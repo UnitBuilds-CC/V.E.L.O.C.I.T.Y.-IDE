@@ -42,6 +42,13 @@ pub const AOM_DISABLED: u16 = 17;
 /// selected-state of a form was invisible to the fact base, so a check that
 /// really landed still diffed as "no state change" (bug #52).
 pub const AOM_CHECKED: u16 = 18;
+/// Link target of an `<a>`. The AOM described *that* something was a link and
+/// what it was called, but never where it went, so a page of job listings was
+/// readable as a list of titles with no way to reach any of them.
+///
+/// There is deliberately no matching `src`: `<img>` and `<iframe>` are filtered
+/// out of the AOM projection, so such a predicate could never be emitted.
+pub const AOM_HREF: u16 = 19;
 
 // ---------------------------------------------------------------------------
 // Canvas / drawing: 40..=69
@@ -155,6 +162,9 @@ pub const OUTCOME_SIGNALS: u16 = 293;
 pub const OUTCOME_CONFIDENCE: u16 = 294;
 /// Unix timestamp (ms) when the outcome was recorded.
 pub const OUTCOME_TIMESTAMP: u16 = 295;
+/// The document shipped scripts but produced no readable body: it did not
+/// render, which is a different fact from "this page is short".
+pub const SESSION_RENDER: u16 = 296;
 
 /// Human-readable name for a predicate id — used when rendering NDA facts as
 /// text for LLM consumption (names cost fewer reasoning tokens than raw ids).
@@ -169,6 +179,7 @@ pub fn predicate_name(id: u16) -> &'static str {
         AOM_SELECTOR => "selector",
         AOM_DISABLED => "disabled",
         AOM_CHECKED => "checked",
+        AOM_HREF => "href",
         CANVAS_CONTEXT => "canvas.context",
         CANVAS_SIZE => "canvas.size",
         CANVAS_DRAW_CALLS => "canvas.drawCalls",
@@ -211,6 +222,7 @@ pub fn predicate_name(id: u16) -> &'static str {
         OUTCOME_SIGNALS => "outcome.signals",
         OUTCOME_CONFIDENCE => "outcome.confidence",
         OUTCOME_TIMESTAMP => "outcome.timestamp",
+        SESSION_RENDER => "session.render",
         _ => "unknown",
     }
 }

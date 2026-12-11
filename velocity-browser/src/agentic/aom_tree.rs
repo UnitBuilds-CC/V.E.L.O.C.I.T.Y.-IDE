@@ -2,7 +2,8 @@ use crate::dom::DomTree;
 use crate::nda::{NdaDocument, NdaTriple};
 use crate::parser::html::{DomNode, NodeType};
 use crate::predicates::{
-    AOM_ACTIONABILITY, AOM_CHECKED, AOM_EXPANDED, AOM_FOCUSED, AOM_NAME, AOM_ROLE, AOM_VALUE,
+    AOM_ACTIONABILITY, AOM_CHECKED, AOM_EXPANDED, AOM_FOCUSED, AOM_HREF, AOM_NAME, AOM_ROLE,
+    AOM_VALUE,
 };
 
 /// Recursively collect the visible text content of a node and its descendants,
@@ -16,12 +17,26 @@ fn collect_inner_text(tree: &DomTree, node_id: usize) -> String {
 }
 
 fn inner_text_walk(tree: &DomTree, id: usize, out: &mut String) {
-    if let Some(node) = tree.get_node(id) {
-        if node.node_type == NodeType::Text {
-            out.push_str(&node.text_content);
+    // Iterative on purpose. This runs once per element from build_aom_nodes, and the
+    // recursive form held a stack frame per level of nesting, so a deeply nested
+    // document overflowed the thread partway through load rather than finishing.
+    let mut pending: Vec<usize> = Vec::with_capacity(32);
+    let mut preorder: Vec<usize> = Vec::with_capacity(32);
+    pending.push(id);
+    while let Some(cur) = pending.pop() {
+        preorder.push(cur);
+        if let Some(node) = tree.get_node(cur) {
+            // Push in reverse so children are visited in document order.
+            for &child in node.children.iter().rev() {
+                pending.push(child);
+            }
         }
-        for &child in &node.children {
-            inner_text_walk(tree, child, out);
+    }
+    for cur in preorder {
+        if let Some(node) = tree.get_node(cur) {
+            if node.node_type == NodeType::Text {
+                out.push_str(&node.text_content);
+            }
         }
     }
 }
@@ -91,6 +106,84 @@ fn associated_label_text(tree: &DomTree, node: &DomNode) -> Option<String> {
     None
 }
 
+/// Resolve a document's `href` against the page URL.
+///
+/// `build_aom_nodes` has no base to work from, so it stores the attribute exactly as
+/// written. That is fine for the DOM and useless to an agent: remoteok's links came
+/// back as `/jobs/123`, which cannot be fetched, clicked, or deduplicated across pages.
+pub fn resolve_url(base: &str, href: &str) -> String {
+    let href = href.trim();
+    if href.is_empty() {
+        return String::new();
+    }
+    // Schemes that are not a location at all.
+    if href.starts_with('#')
+        || href.starts_with("mailto:")
+        || href.starts_with("tel:")
+        || href.starts_with("javascript:")
+        || href.starts_with("data:")
+        || href.starts_with("blob:")
+    {
+        return href.to_string();
+    }
+    // Already fully qualified: any scheme, not just the ones listed above.
+    if href.contains("://") {
+        return href.to_string();
+    }
+    let Some((scheme, rest)) = base.split_once("://") else {
+        return href.to_string();
+    };
+    let (host, base_path) = match rest.split_once('/') {
+        Some((h, p)) => (h, p),
+        None => (rest, ""),
+    };
+    if href.starts_with("://") {
+        return format!("{}{}", scheme, href);
+    }
+    if let Some(remainder) = href.strip_prefix("//") {
+        return format!("{}://{}", scheme, remainder);
+    }
+    if let Some(abs) = href.strip_prefix('/') {
+        return format!("{}://{}/{}", scheme, host, abs);
+    }
+    // Relative to the directory of the current document.
+    let dir = match base_path.rsplit_once('/') {
+        Some((d, _)) => d,
+        None => "",
+    };
+    let joined = if dir.is_empty() {
+        href.to_string()
+    } else {
+        format!("{}/{}", dir, href)
+    };
+    // Collapse `.` and `..` segments without allocating twice where avoidable.
+    let mut out: Vec<&str> = Vec::new();
+    for seg in joined.split('/') {
+        match seg {
+            "." | "" => continue,
+            ".." => {
+                out.pop();
+            }
+            s => out.push(s),
+        }
+    }
+    format!("{}://{}/{}", scheme, host, out.join("/"))
+}
+
+impl AgenticAomTree {
+    /// Rewrite every `href` in place to an absolute URL against `base`.
+    pub fn absolutize_links(nodes: &mut [AgenticAomNode], base: &str) {
+        if base.is_empty() {
+            return;
+        }
+        for node in nodes.iter_mut() {
+            if !node.href.is_empty() {
+                node.href = resolve_url(base, &node.href);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,6 +204,106 @@ mod tests {
             children: Vec::new(),
             parent: None,
         }
+    }
+
+    #[test]
+    fn link_href_is_exported_as_a_fact() {
+        // The AOM reported "there is a link named Senior Rust Engineer" but not where
+        // it went, so a page of listings could be read and never followed.
+        let tree = DomTree::new(vec![make_node(
+            0,
+            "a",
+            &[("href", "/jobs/4412"), ("title", "Senior Rust Engineer")],
+        )]);
+        let nodes = AgenticAomTree::build_aom_nodes(&tree);
+        assert_eq!(nodes[0].role, "link");
+        assert_eq!(nodes[0].href, "/jobs/4412");
+
+        let triples = AgenticAomTree::to_nda_triples(&nodes);
+        assert!(
+            triples.iter().any(|t| t.predicate_id == AOM_HREF),
+            "href must be emitted as a triple"
+        );
+
+        let text = AgenticAomTree::to_nda_document(&nodes).facts_text();
+        assert!(
+            text.contains("/jobs/4412"),
+            "href must survive into the readable fact dump"
+        );
+    }
+
+    #[test]
+    fn nodes_without_a_target_emit_no_href_fact() {
+        let tree = DomTree::new(vec![make_node(0, "button", &[])]);
+        let nodes = AgenticAomTree::build_aom_nodes(&tree);
+        assert!(nodes[0].href.is_empty());
+        assert!(!AgenticAomTree::to_nda_triples(&nodes)
+            .iter()
+            .any(|t| t.predicate_id == AOM_HREF));
+    }
+
+    #[test]
+    fn relative_hrefs_resolve_against_the_document() {
+        let base = "https://remoteok.com/jobs/backend";
+        assert_eq!(
+            resolve_url(base, "/job/123"),
+            "https://remoteok.com/job/123",
+            "root-relative"
+        );
+        assert_eq!(
+            resolve_url(base, "456"),
+            "https://remoteok.com/jobs/456",
+            "same-directory relative"
+        );
+        assert_eq!(
+            resolve_url(base, "../api"),
+            "https://remoteok.com/api",
+            "parent traversal"
+        );
+        assert_eq!(
+            resolve_url(base, "//cdn.example.com/x.js"),
+            "https://cdn.example.com/x.js",
+            "protocol-relative"
+        );
+        assert_eq!(
+            resolve_url(base, "https://other.site/p"),
+            "https://other.site/p",
+            "already absolute"
+        );
+        assert_eq!(resolve_url(base, "#section"), "#section");
+        assert_eq!(resolve_url(base, "mailto:a@b.c"), "mailto:a@b.c");
+        assert_eq!(resolve_url("", "/x"), "/x", "no base, no rewrite");
+    }
+
+    #[test]
+    fn absolutize_links_rewrites_only_present_hrefs() {
+        let mut nodes = vec![
+            AgenticAomNode {
+                id: "n1".into(),
+                role: "link".into(),
+                name: "Job".into(),
+                value: String::new(),
+                actionability_score: 100,
+                is_focused: false,
+                is_expanded: false,
+                is_checked: false,
+                href: "/jobs/9".into(),
+            },
+            AgenticAomNode {
+                id: "n2".into(),
+                role: "button".into(),
+                name: "Go".into(),
+                value: String::new(),
+                actionability_score: 100,
+                is_focused: false,
+                is_expanded: false,
+                is_checked: false,
+                href: String::new(),
+            },
+        ];
+        AgenticAomTree::absolutize_links(&mut nodes, "https://remoteok.com/");
+        assert_eq!(nodes[0].href, "https://remoteok.com/jobs/9");
+        assert!(nodes[1].href.is_empty(), "an absent href must stay absent");
     }
 
     #[test]
@@ -192,6 +385,7 @@ mod tests {
             is_focused: false,
             is_expanded: false,
             is_checked: false,
+            href: String::new(),
         }];
         let triples = AgenticAomTree::to_nda_triples(&nodes);
         // role + name + actionability = 3
@@ -211,6 +405,7 @@ mod tests {
             is_focused: true,
             is_expanded: false,
             is_checked: false,
+            href: String::new(),
         }];
         let triples = AgenticAomTree::to_nda_triples(&nodes);
         let focused = triples.iter().find(|t| t.predicate_id == AOM_FOCUSED);
@@ -228,6 +423,7 @@ mod tests {
             is_focused: false,
             is_expanded: true,
             is_checked: false,
+            href: String::new(),
         }];
         let triples = AgenticAomTree::to_nda_triples(&nodes);
         let expanded = triples.iter().find(|t| t.predicate_id == AOM_EXPANDED);
@@ -245,6 +441,7 @@ mod tests {
             is_focused: false,
             is_expanded: false,
             is_checked: false,
+            href: String::new(),
         }];
         let doc = AgenticAomTree::to_nda_document(&nodes);
         assert!(!doc.facts.is_empty());
@@ -356,6 +553,7 @@ mod tests {
             is_focused: false,
             is_expanded: false,
             is_checked: false,
+            href: String::new(),
         }];
         let triples = AgenticAomTree::to_nda_triples(&nodes);
         let val = triples.iter().find(|t| t.predicate_id == AOM_VALUE);
@@ -373,6 +571,7 @@ mod tests {
             is_focused: false,
             is_expanded: false,
             is_checked: false,
+            href: String::new(),
         }];
         let triples = AgenticAomTree::to_nda_triples(&nodes);
         let name_triple = triples.iter().find(|t| t.predicate_id == AOM_NAME);
@@ -537,6 +736,10 @@ pub struct AgenticAomNode {
     /// Checkbox/radio currently checked. Kept out of `value` (which carries
     /// the control's submission value) so both facts survive independently.
     pub is_checked: bool,
+    /// Resolved link target for `<a href>`. Empty when the node is not a link.
+    /// Only `<a>` reaches the AOM with a target: images and frames are filtered out
+    /// of this projection entirely, so there is deliberately no `src` field.
+    pub href: String,
 }
 
 pub struct AgenticAomTree;
@@ -544,9 +747,16 @@ pub struct AgenticAomTree;
 impl AgenticAomTree {
     pub fn build_aom_nodes(tree: &DomTree) -> Vec<AgenticAomNode> {
         let mut aom_nodes = Vec::new();
+        let live = tree.reachable_ids();
 
         for node in &tree.nodes {
             if node.node_type != NodeType::Element {
+                continue;
+            }
+            // Content a script removed (or built and never mounted) is still in
+            // the arena. Listing it here would let an agent act on a node the
+            // page no longer shows.
+            if !live.contains(&node.id) {
                 continue;
             }
 
@@ -633,6 +843,13 @@ impl AgenticAomTree {
                             .cloned()
                             .filter(|s| !s.is_empty())
                     })
+                    // A script-filled container is known by what it shows.
+                    // `#app` / `#root` are mount-point plumbing; once JS writes
+                    // into them, the text is the only agent-readable signal that
+                    // the content arrived at all.
+                    .or_else(|| {
+                        (role == "generic").then(|| collect_inner_text(tree, node.id)).filter(|s| !s.is_empty())
+                    })
                     .or_else(|| node.attributes.get("name").cloned())
                     .or_else(|| node.attributes.get("id").cloned())
                     .or_else(|| node.attributes.get("title").cloned())
@@ -665,6 +882,10 @@ impl AgenticAomTree {
                 _ => 10,
             };
 
+            // Emitted as written in the document; resolving against the page URL
+            // is the caller's job, since build_aom_nodes has no base to work from.
+            let href = node.attributes.get("href").cloned().unwrap_or_default();
+
             aom_nodes.push(AgenticAomNode {
                 id: format!("node_{}", node.id),
                 role: role.to_string(),
@@ -674,6 +895,7 @@ impl AgenticAomTree {
                 is_focused,
                 is_expanded,
                 is_checked,
+                href,
             });
         }
 
@@ -704,6 +926,9 @@ impl AgenticAomTree {
             if node.is_checked {
                 triples.push(NdaTriple::new(&node.id, AOM_CHECKED, "checked"));
             }
+            if !node.href.is_empty() {
+                triples.push(NdaTriple::new(&node.id, AOM_HREF, &node.href));
+            }
         }
         triples
     }
@@ -730,6 +955,9 @@ impl AgenticAomTree {
             }
             if node.is_checked {
                 doc.push_str(&node.id, AOM_CHECKED, "checked");
+            }
+            if !node.href.is_empty() {
+                doc.push_str(&node.id, AOM_HREF, &node.href);
             }
         }
         doc
