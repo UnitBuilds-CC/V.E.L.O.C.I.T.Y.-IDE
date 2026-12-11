@@ -14,6 +14,14 @@ V.E.L.O.C.I.T.Y. is a Rust workspace (`resolver = "2"`) containing six crates:
 | `velocity-serve` | Headless frame server (software-renders the IDE to PNG over HTTP) |
 | `velocity-e2e` | End-to-end test harness |
 
+**The MCP crate's package name is `velocity_mcp`, with an underscore, while its directory is
+`velocity-mcp`.** Every other crate matches its directory. This is load-bearing, not cosmetic:
+there is no explicit `[[bin]]`, so the binary is named from the package (`target/release/velocity_mcp`),
+and `ci.yml` and `release.yml` both copy that path, three dependents declare the dependency under
+that key, and `coverage-thresholds.toml` uses it. So `cargo build -p velocity-mcp` fails with
+"did not match any packages" — use `cargo -p velocity_mcp`, or the directory path. Renaming it would
+move the release artifact path for no functional gain.
+
 ## Directory Routes
 
 ```
