@@ -1,5 +1,5 @@
 use crate::parser::html::{DomNode, HtmlParser, NodeType};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
 pub struct DomTree {
@@ -11,6 +11,41 @@ impl DomTree {
         Self { nodes }
     }
 
+    /// Ids reachable from a document root.
+    ///
+    /// Elements a script created but never mounted, and nodes a script removed,
+    /// stay in the arena with no parent. Reading them as page content is how a
+    /// stale tree becomes a confident wrong answer, so every readable surface
+    /// has to ask this question rather than `parent.is_none()`.
+    pub fn reachable_ids(&self) -> HashSet<usize> {
+        let mut roots: Vec<usize> = self
+            .nodes
+            .iter()
+            .filter(|n| n.parent.is_none() && matches!(n.tag_name.as_str(), "#document" | "html"))
+            .map(|n| n.id)
+            .collect();
+        if roots.is_empty() {
+            // A hand-built fragment with no document node: fall back to every
+            // parentless node so the caller still sees the content it holds.
+            roots = self
+                .nodes
+                .iter()
+                .filter(|n| n.parent.is_none())
+                .map(|n| n.id)
+                .collect();
+        }
+        let mut seen = HashSet::new();
+        let mut stack = roots;
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(node) = self.nodes.get(id) {
+                stack.extend(node.children.iter().copied());
+            }
+        }
+        seen
+    }
     pub fn get_node(&self, id: usize) -> Option<&DomNode> {
         self.nodes.get(id)
     }
