@@ -31,8 +31,8 @@ use crate::parser::{CssMatcher, FastCssParser, HtmlParser, StreamJitTokenizer};
 use crate::predicates::{
     AOM_FOCUSED, LAYOUT_BOUNDS, LAYOUT_IN_VIEWPORT, LAYOUT_VISIBILITY, SESSION_CONTENT,
     SESSION_COOKIE, SESSION_FORM_COUNT, SESSION_HEADING, SESSION_INTERACTIVE_COUNT,
-    SESSION_LINK_COUNT, SESSION_SCROLL, SESSION_STORAGE, SESSION_TEXT_LENGTH, SESSION_TITLE,
-    SESSION_URL,
+    SESSION_LINK_COUNT, SESSION_RENDER, SESSION_SCROLL, SESSION_STORAGE, SESSION_TEXT_LENGTH,
+    SESSION_TITLE, SESSION_URL,
 };
 use crate::session_auth::{AuthReseeder, AuthTokenState};
 use crate::session_cookie_store::CookieStore;
@@ -113,6 +113,13 @@ pub struct SessionNet {
     pub proxy_resolver: ProxyResolver,
     pub tls_rotator: TlsFingerprintRotator,
     pub quic_transport: Option<QuicConnection>,
+    /// Status of the most recent document fetch, or `None` if none has happened.
+    /// LinkedIn answers 429 to roughly half of single requests; without this the
+    /// rate-limit page loaded as a real page with no jobs in it.
+    pub last_status: Option<u16>,
+    /// `Retry-After` delay in seconds from the last response, when it was a plain
+    /// number. HTTP-date forms are ignored rather than guessed at.
+    pub last_retry_after: Option<u64>,
 }
 
 impl SessionNet {
@@ -123,6 +130,8 @@ impl SessionNet {
             proxy_resolver: ProxyResolver::direct(),
             tls_rotator: TlsFingerprintRotator::velocity_native(),
             quic_transport: None,
+            last_status: None,
+            last_retry_after: None,
         }
     }
 }
@@ -233,6 +242,11 @@ impl BrowserSession {
         self.net.http_client.proxy = resolver;
     }
 
+    /// Send every request in this session as `profile`.
+    pub fn set_profile(&mut self, profile: crate::engine::profile::DeviceProfile) {
+        self.net.http_client.profile = profile;
+    }
+
     /// Predict next optimal action target using local feature vectors
     pub fn predict_action(&self) -> Option<PredictedActionTarget> {
         if let Some(tree) = &self.dom.dom_tree {
@@ -275,6 +289,10 @@ impl BrowserSession {
     /// Fetch HTML over native HTTP transport client and parse into DOM tree
     pub fn fetch_and_load(&mut self, url: &str) -> Result<Vec<NdaTriple>, BrowserError> {
         log::info!("fetch_and_load: GET {}", url);
+        // Cleared first so a synthetic document (data:, about:) cannot inherit the
+        // status of whatever was fetched before it.
+        self.net.last_status = None;
+        self.net.last_retry_after = None;
         // Synthetic schemes carry their own document and never reach the
         // network, so they are resolved before the sandbox check: nothing
         // leaves the process, so there is no host to authorise.
@@ -291,6 +309,11 @@ impl BrowserSession {
             log::error!("fetch_and_load: HTTP GET {} failed: {}", url, e);
             BrowserError::NetworkError(e.to_string())
         })?;
+        self.net.last_status = Some(resp.status_code);
+        self.net.last_retry_after = resp
+            .headers
+            .get("retry-after")
+            .and_then(|v| v.trim().parse::<u64>().ok());
         log::info!(
             "fetch_and_load: {} returned status {}",
             url,
@@ -300,6 +323,77 @@ impl BrowserSession {
             .network_tracker
             .record_request(url, "GET", resp.status_code, "document");
         Ok(self.load_html(url, &resp.body))
+    }
+
+    /// HTTP status of the most recent network document fetch. `None` when nothing
+    /// has been fetched, or when the document came from a synthetic scheme.
+    pub fn last_status(&self) -> Option<u16> {
+        self.net.last_status
+    }
+
+    /// `fetch_and_load`, but a non-2xx answer is an error rather than a page.
+    ///
+    /// A browser renders a 404 and a rate-limit interstitial, because a human is
+    /// looking at it. A scraper needs the difference: LinkedIn replies 429 to about
+    /// half of isolated requests, and that body parses into a perfectly valid empty
+    /// document, so "no jobs found" and "you are being throttled" look identical.
+    /// Returns the status, or `(0, triples)` for a synthetic document that never
+    /// reached the network.
+    pub fn fetch_and_load_checked(
+        &mut self,
+        url: &str,
+    ) -> Result<(u16, Vec<NdaTriple>), BrowserError> {
+        let triples = self.fetch_and_load(url)?;
+        match self.net.last_status {
+            // Synthetic scheme: there was no response to judge.
+            None => Ok((0, triples)),
+            Some(code) if (200..300).contains(&code) => Ok((code, triples)),
+            Some(code) => Err(BrowserError::NetworkError(format!(
+                "HTTP {} for {}",
+                code, url
+            ))),
+        }
+    }
+
+    /// Retry a fetch on throttle responses, honouring `Retry-After` when the server
+    /// sends one and backing off exponentially when it does not.
+    ///
+    /// LinkedIn answers a substantial share of isolated requests with 429. A scraper
+    /// that treats that as an empty page silently learns nothing; one that hammers
+    /// immediately makes it worse. `max_wait_ms` bounds a single sleep so a server
+    /// asking for an hour cannot stall a crawl.
+    pub fn fetch_and_load_retrying(
+        &mut self,
+        url: &str,
+        max_attempts: usize,
+        max_wait_ms: u64,
+    ) -> Result<(u16, Vec<NdaTriple>), BrowserError> {
+        let attempts = max_attempts.max(1);
+        let mut attempt = 0usize;
+        loop {
+            attempt += 1;
+            let triples = self.fetch_and_load(url)?;
+            let status = match self.net.last_status {
+                None => return Ok((0, triples)),
+                Some(code) => code,
+            };
+            if (200..300).contains(&status) {
+                return Ok((status, triples));
+            }
+            let retryable = matches!(status, 429 | 500 | 502 | 503 | 504);
+            if !retryable || attempt >= attempts {
+                return Err(BrowserError::NetworkError(format!(
+                    "HTTP {} for {} after {} attempt(s)",
+                    status, url, attempt
+                )));
+            }
+            let wait_ms = match self.net.last_retry_after {
+                Some(seconds) => seconds.saturating_mul(1000),
+                None => 500u64.saturating_mul(1u64 << (attempt - 1).min(5)),
+            }
+            .min(max_wait_ms);
+            std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+        }
     }
 
     /// Native pure-Rust HTML document loading and DOM tree compilation
@@ -325,6 +419,19 @@ impl BrowserSession {
 
         // Execute <script> tags automatically
         self.execute_scripts();
+
+        // A script can rename the document, and `page_title` is what the readable
+        // surfaces actually print - the page text header, the observation line, the
+        // history entry and the SESSION_TITLE fact. Re-derive it from the tree once
+        // scripts have run instead of keeping the value parsed before them.
+        if let Some(tree) = self.dom.dom_tree.as_ref() {
+            let titled = tree.extract_page_title();
+            if !titled.is_empty() && titled != self.page_title {
+                self.page_title = titled;
+                let cur = self.history_stack.current_index;
+                self.history_stack.items[cur].title = self.page_title.clone();
+            }
+        }
 
         self.trace_collector
             .record_console("info", &format!("Loaded HTML from {}", url));
@@ -1113,8 +1220,9 @@ impl BrowserSession {
             buf.push_str(&self.page_title);
             buf.push(' ');
         }
+        let live = tree.reachable_ids();
         for node in &tree.nodes {
-            if node.parent.is_none() {
+            if node.parent.is_none() && live.contains(&node.id) {
                 Self::visible_text_walk(tree, node.id, &mut buf);
             }
         }
@@ -1126,23 +1234,34 @@ impl BrowserSession {
     /// with the page title.
     fn visible_text_walk(tree: &DomTree, id: usize, out: &mut String) {
         use crate::parser::html::NodeType;
-        let Some(node) = tree.get_node(id) else {
-            return;
-        };
-        if node.node_type == NodeType::Element
-            && matches!(
-                node.tag_name.as_str(),
-                "script" | "style" | "noscript" | "title"
-            )
-        {
-            return;
+        // Iterative for the same reason as agentic::aom_tree::inner_text_walk: one frame
+        // per nesting level is a crash budget that real documents exceed.
+        let mut pending: Vec<usize> = vec![id];
+        let mut preorder: Vec<usize> = Vec::new();
+        while let Some(cur) = pending.pop() {
+            let Some(node) = tree.get_node(cur) else {
+                continue;
+            };
+            if node.node_type == NodeType::Element
+                && matches!(
+                    node.tag_name.as_str(),
+                    "script" | "style" | "noscript" | "title"
+                )
+            {
+                continue;
+            }
+            preorder.push(cur);
+            for &child in node.children.iter().rev() {
+                pending.push(child);
+            }
         }
-        if node.node_type == NodeType::Text {
-            out.push_str(&node.text_content);
-            out.push(' ');
-        }
-        for &child in &node.children {
-            Self::visible_text_walk(tree, child, out);
+        for cur in preorder {
+            if let Some(node) = tree.get_node(cur) {
+                if node.node_type == NodeType::Text {
+                    out.push_str(&node.text_content);
+                    out.push(' ');
+                }
+            }
         }
     }
 
@@ -1187,8 +1306,9 @@ impl BrowserSession {
             out.push_str(&self.page_title);
             out.push_str("\n\n");
         }
+        let live = tree.reachable_ids();
         for node in &tree.nodes {
-            if node.parent.is_none() {
+            if node.parent.is_none() && live.contains(&node.id) {
                 Self::markdown_walk(tree, node.id, &mut out);
             }
         }
@@ -1217,8 +1337,9 @@ impl BrowserSession {
             Some(id) => Self::markdown_walk(tree, id, &mut out),
             // Fragment documents have no body; render everything instead.
             None => {
+                let live = tree.reachable_ids();
                 for node in &tree.nodes {
-                    if node.parent.is_none() {
+                    if node.parent.is_none() && live.contains(&node.id) {
                         Self::markdown_walk(tree, node.id, &mut out);
                     }
                 }
@@ -2080,7 +2201,8 @@ impl BrowserSession {
 
         // Add native Agentic AOM and 2D Layout Bounding Box triples
         if let Some(tree) = &self.dom.dom_tree {
-            let aom_nodes = AgenticAomTree::build_aom_nodes(tree);
+            let mut aom_nodes = AgenticAomTree::build_aom_nodes(tree);
+            AgenticAomTree::absolutize_links(&mut aom_nodes, &self.current_url);
             for t in AgenticAomTree::to_nda_triples(&aom_nodes) {
                 encoder.triples.push(t);
             }
@@ -2129,6 +2251,47 @@ impl BrowserSession {
         encoder.triples
     }
 
+    /// Describe a document that shipped scripts but kept an empty body.
+    ///
+    /// A JS-rendered page that never renders currently looks identical to a
+    /// short page: a handful of characters and no complaint. That is the quiet
+    /// failure this engine must not make - the agent needs to know the content
+    /// is missing because it never arrived, not that the page is small.
+    fn script_shell_note(&self) -> Option<String> {
+        let tree = self.dom.dom_tree.as_ref()?;
+        let mut scripts = 0usize;
+        let mut external = 0usize;
+        let mut mounts = 0usize;
+        for node in &tree.nodes {
+            if node.tag_name == "script" {
+                scripts += 1;
+                if node.attributes.contains_key("src") {
+                    external += 1;
+                }
+            }
+            // An empty element that carries an id is where a framework was told
+            // to put the page; its emptiness is positive evidence of no mount.
+            if node.children.is_empty()
+                && node.attributes.contains_key("id")
+                && matches!(node.tag_name.as_str(), "div" | "main" | "section" | "body")
+            {
+                mounts += 1;
+            }
+        }
+        if scripts == 0 || mounts == 0 {
+            return None;
+        }
+        let visible = self.page_text();
+        let chars = visible.chars().count();
+        if chars > 120 {
+            return None;
+        }
+        Some(format!(
+            "unrendered script shell: {} script node(s) ({} external), {} empty mount target(s), {} chars of visible text",
+            scripts, external, mounts, chars
+        ))
+    }
+
     /// Whether a layout box intersects the scrolled viewport rectangle.
     /// Hidden boxes are never "in viewport" regardless of geometry.
     fn box_in_viewport(&self, b: &LayoutBox) -> bool {
@@ -2165,7 +2328,8 @@ impl BrowserSession {
 
         if let Some(tree) = &self.dom.dom_tree {
             // Readable AOM: roles/names/values survive as recoverable strings.
-            let aom_nodes = AgenticAomTree::build_aom_nodes(tree);
+            let mut aom_nodes = AgenticAomTree::build_aom_nodes(tree);
+            AgenticAomTree::absolutize_links(&mut aom_nodes, &self.current_url);
             doc.merge(&AgenticAomTree::to_nda_document(&aom_nodes));
 
             // Layout geometry as readable literals ("x,y,w,h" + visibility),
@@ -2256,6 +2420,12 @@ impl BrowserSession {
             }
             if !content.is_empty() {
                 doc.push_str(&self.session_id, SESSION_CONTENT, &content);
+            }
+            // Independent of the content fact above: the readability projection
+            // falls back to the title, so a page that never rendered still
+            // reports content. The shell note judges the body, not the summary.
+            if let Some(shell) = self.script_shell_note() {
+                doc.push_str(&self.session_id, SESSION_RENDER, &shell);
             }
         }
 
@@ -3249,6 +3419,467 @@ mod agent_action_tests {
     }
 
     #[test]
+    fn parsed_elements_are_reachable_to_scripts_after_load() {
+        let mut session = BrowserSession::new("s_bridge".to_string());
+        session.load_html(
+            "https://probe.local/",
+            "<html><body><div id=\"app\">server text</div></body></html>",
+        );
+        // The interpreter's arena used to hold only a synthetic html/head/body, so
+        // getElementById for a server-rendered element returned null and a SPA had
+        // nothing to mount into.
+        let found = session.eval_js("document.getElementById('app')").unwrap();
+        assert!(
+            found.contains("__node_id__"),
+            "a parsed element must be reachable from the script DOM: {found}"
+        );
+        // Negative control: the assertion above must be able to fail.
+        let missing = session.eval_js("document.getElementById('nope')").unwrap();
+        assert!(
+            !missing.contains("__node_id__"),
+            "an absent id must not resolve: {missing}"
+        );
+    }
+
+    #[test]
+    fn a_script_written_dom_reaches_page_text_and_the_aom() {
+        let mut session = BrowserSession::new("s_mutate".to_string());
+        session.load_html(
+            "https://probe.local/",
+            "<html><head><title>Server Title</title></head><body><div id=\"app\"></div> \
+             <script>document.getElementById('app').textContent = 'Rendered by script';</script> \
+             </body></html>",
+        );
+        let text = session.page_text();
+        assert!(
+            text.contains("Rendered by script"),
+            "page_text lost the script's mutation: {text}"
+        );
+        // The point of the exercise: an agent reads the AOM, not raw HTML. A
+        // container script-filled must surface its content, not its mount id.
+        let observe = session.agent_observe();
+        assert!(
+            observe.contains("Rendered by script"),
+            "the AOM never saw content a script wrote: {observe}"
+        );
+        assert!(
+            session
+                .eval_js("document.title")
+                .unwrap()
+                .contains("Server Title"),
+            "scripts must see the title the parser read"
+        );
+    }
+
+    #[test]
+    fn a_multi_statement_script_still_reaches_the_dom() {
+        // The pipeline hands `eval_statement` an entire script body. Every
+        // dom_api arm matches a single expression, so the moment a page writes
+        // two statements the DOM access stops being modelled at all — which is
+        // why real pages, not just React bundles, render nothing.
+        let mut session = BrowserSession::new("s_multistmt".to_string());
+        session.load_html(
+            "https://probe.local/",
+            "<html><body><div id=\"app\"></div><script>var heading = 'Deal Desk'; \
+             var name = 'Rust Engineer'; \
+             document.getElementById('app').textContent = name;</script></body></html>",
+        );
+        let text = session.page_text();
+        assert!(
+            text.contains("Rust Engineer"),
+            "a second statement hid the DOM write from the tree: {text}"
+        );
+        assert!(
+            session.agent_observe().contains("Rust Engineer"),
+            "the AOM never saw the mutation: {}",
+            session.agent_observe()
+        );
+    }
+
+    #[test]
+    fn a_node_a_script_builds_lands_in_the_document() {
+        // Create, fill, mount: the three-statement shape every hand-written
+        // widget uses. Before the handle was addressed in the tree the element
+        // existed only in the interpreter's arena and the page stayed empty.
+        let mut session = BrowserSession::new("s_build".to_string());
+        session.load_html(
+            "https://probe.local/",
+            "<html><body><div id=\"app\"></div><script>var card = document.createElement('p'); \
+             card.textContent = 'Built by script'; \
+             document.getElementById('app').appendChild(card);</script></body></html>",
+        );
+        let text = session.page_text();
+        assert!(
+            text.contains("Built by script"),
+            "the mounted node is not in page_text: {text}"
+        );
+        let observe = session.agent_observe();
+        assert!(
+            observe.contains("Built by script"),
+            "the mounted node is not in the AOM: {observe}"
+        );
+    }
+
+    #[test]
+    fn an_unrendered_page_announces_itself_instead_of_looking_short() {
+        let mut shell = BrowserSession::new("s_shell".to_string());
+        shell.load_html(
+            "https://probe.local/",
+            "<html><head><title>Careers</title></head><body><div id=\"root\"></div> \
+             <script src=\"/app.js\"></script></body></html>",
+        );
+        let observed = shell.agent_observe();
+        assert!(
+            observed.contains("script shell"),
+            "an empty document that shipped scripts must say so: {observed}"
+        );
+        assert!(
+            observed.contains("1 external"),
+            "the note must count what it blamed: {observed}"
+        );
+        assert!(
+            observed.contains("1 empty mount target"),
+            "the note must name the container that stayed empty: {observed}"
+        );
+
+        // Control: a server-rendered page that also happens to carry a script
+        // is not a shell and must not be labelled one.
+        let mut full = BrowserSession::new("s_full".to_string());
+        full.load_html(
+            "https://probe.local/",
+            "<html><body><h1>Rust Lead</h1><p>A reasonably long paragraph of real \
+             server rendered copy that a reader can actually use for something.</p> \
+             <script>var x = 1;</script></body></html>",
+        );
+        assert!(
+            !full.agent_observe().contains("script shell"),
+            "a content-bearing page was mislabelled: {}",
+            full.agent_observe()
+        );
+    }
+
+    #[test]
+    fn scripted_state_changes_reach_the_agent_surfaces() {
+        // The first table proved content arrives. This one proves *state* does:
+        // a typed value, a ticked box, a disabled field, a removed node and a
+        // built link are precisely what an agent needs right in order to read or
+        // fill a form. Deletions matter as much as additions - content a script
+        // removed but the surface still shows is a plausible wrong answer.
+        type StateCheck = fn(&mut BrowserSession) -> bool;
+        let cases: Vec<(&str, &str, StateCheck)> = vec![
+            (
+                "input value",
+                "document.getElementById('q').value = 'rust';",
+                |s| s.agent_observe().contains("|value|rust"),
+            ),
+            (
+                "checked",
+                "document.getElementById('ok').checked = true;",
+                |s| {
+                    s.agent_observe().contains("|checked|")
+                        && s.eval_js("document.getElementById('ok').checked")
+                            .unwrap_or_default()
+                            .contains("true")
+                },
+            ),
+            (
+                "disabled",
+                "document.getElementById('q').disabled = true;",
+                |s| {
+                    s.eval_js("document.getElementById('q').disabled")
+                        .unwrap_or_default()
+                        .contains("true")
+                },
+            ),
+            (
+                "hidden",
+                "document.getElementById('gone').hidden = true;",
+                |s| {
+                    s.eval_js("document.getElementById('gone').hidden")
+                        .unwrap_or_default()
+                        .contains("true")
+                },
+            ),
+            (
+                "innerText setter",
+                "document.getElementById('app').innerText = 'N2';",
+                |s| s.page_text().contains("N2"),
+            ),
+            (
+                "remove",
+                "document.getElementById('gone').remove();",
+                |s| !s.page_text().contains("GONE"),
+            ),
+            (
+                "replaceChildren",
+                "var c = document.createElement('p'); c.textContent = 'N7'; \
+                 document.getElementById('app').replaceChildren(c);",
+                |s| s.page_text().contains("N7") && !s.page_text().contains("GONE"),
+            ),
+            (
+                "prepend order",
+                "var c = document.createElement('p'); c.textContent = 'N8'; \
+                 document.getElementById('app').prepend(c);",
+                |s| {
+                    let t = s.page_text();
+                    t.find("N8").is_some() && t.find("N8") < t.find("GONE")
+                },
+            ),
+            (
+                "built link href",
+                "var a = document.createElement('a'); a.href = '/jobs/42'; a.textContent = 'Apply'; \
+                 document.getElementById('app').appendChild(a);",
+                |s| s.agent_observe().contains("/jobs/42"),
+            ),
+            (
+                "body append",
+                "var c = document.createElement('p'); c.textContent = 'N10'; document.body.appendChild(c);",
+                |s| s.page_text().contains("N10"),
+            ),
+        ];
+
+        let mut holes: Vec<&str> = Vec::new();
+        for (idx, (label, script, ok)) in cases.iter().enumerate() {
+            let mut session = BrowserSession::new(format!("s_state_{idx}"));
+            session.load_html(
+                "https://probe.local/",
+                &format!(
+                    "<html><body><div id=\"app\"><p id=\"gone\">GONE</p></div> \
+                     <input id=\"q\" value=\"\"> <input id=\"ok\" type=\"checkbox\"> \
+                     <script>{script}</script></body></html>"
+                ),
+            );
+            if !ok(&mut session) {
+                holes.push(*label);
+            }
+        }
+        assert!(
+            holes.is_empty(),
+            "scripted state the agent could not see: {holes:?}"
+        );
+    }
+
+    #[test]
+    fn removed_content_keeps_no_layout_box() {
+        // The readable surfaces were filtered for detached nodes; geometry was
+        // the remaining claim. An agent must not be handed clickable bounds for
+        // something the page no longer shows.
+        let mut session = BrowserSession::new("s_box".to_string());
+        session.load_html(
+            "https://probe.local/",
+            "<html><body><button id=\"del\">Delete me</button>              <button id=\"keep\">Keep me</button>             <script>document.getElementById('del').remove();</script></body></html>",
+        );
+        let text = session.page_text();
+        assert!(
+            !text.contains("Delete me"),
+            "removed text is still readable: {text}"
+        );
+        let observed = session.agent_observe();
+        let boxes: Vec<&str> = observed
+            .lines()
+            .filter(|l| l.contains("|bounds|"))
+            .collect();
+        assert!(
+            !boxes.is_empty(),
+            "no geometry facts at all, so the assertion below proves nothing: {observed}"
+        );
+        assert!(
+            !observed.contains("Delete me"),
+            "the removed button is still an agent-visible node: {observed}"
+        );
+        assert!(
+            observed.contains("|name|Keep me"),
+            "the surviving button lost its AOM node: {observed}"
+        );
+    }
+
+    #[test]
+    fn dom_code_inside_a_function_reaches_the_document() {
+        // The bridge models top-level statements. Every framework renders from
+        // inside a function, so until the two representations are reconciled,
+        // DOM built in a closure exists only in the arena and the document the
+        // agent reads never changes. Both markers must land: the bridge write
+        // proves the write-back does not discard it, the closure write proves the
+        // arena's work is not discarded either.
+        let mut session = BrowserSession::new("s_closure".to_string());
+        session.load_html(
+            "https://probe.local/",
+            "<html><body><div id=\"app\"></div><script> \
+             document.getElementById('app').textContent = 'Bridge write'; \
+             (function render() { var d = document.createElement('section'); \
+             d.textContent = 'Closure write'; document.body.appendChild(d); })(); \
+             </script></body></html>",
+        );
+        let text = session.page_text();
+        assert!(
+            text.contains("Bridge write"),
+            "the write-back discarded the bridge's own mutation: {text}"
+        );
+        assert!(
+            text.contains("Closure write"),
+            "DOM built inside a function never reached the document: {text}"
+        );
+        assert!(
+            session.agent_observe().contains("Closure write"),
+            "closure-built content is missing from the AOM: {}",
+            session.agent_observe()
+        );
+    }
+
+    #[test]
+    fn every_scripted_dom_shape_a_page_would_use_reaches_the_document() {
+        // One source of truth means the surface has no silent holes: any shape
+        // a real inline script uses has to land in the tree the agent reads.
+        // A shape that falls through to the arena would show up here as a
+        // missing marker instead of rendering a plausible-but-stale page.
+        let cases: [(&str, &str, &str); 12] = [
+            (
+                "textContent by id",
+                "document.getElementById('app').textContent = 'M1';",
+                "M1",
+            ),
+            (
+                "textContent by selector",
+                "document.querySelector('#app').textContent = 'M2';",
+                "M2",
+            ),
+            (
+                "innerHTML",
+                "document.getElementById('app').innerHTML = '<p>M3</p>';",
+                "M3",
+            ),
+            (
+                "create, fill, append",
+                "var c = document.createElement('p'); c.textContent = 'M4'; \
+                 document.getElementById('app').appendChild(c);",
+                "M4",
+            ),
+            (
+                "createTextNode",
+                "var t = document.createTextNode('M5'); \
+                 document.getElementById('app').appendChild(t);",
+                "M5",
+            ),
+            (
+                "className on a handle",
+                "var c = document.createElement('p'); c.className = 'lead'; c.textContent = 'M6'; \
+                 document.getElementById('app').appendChild(c);",
+                "M6",
+            ),
+            (
+                "setAttribute on a handle",
+                "var c = document.createElement('p'); c.setAttribute('data-x', 'M7'); c.textContent = 'M7b'; \
+                 document.getElementById('app').appendChild(c);",
+                "M7b",
+            ),
+            (
+                "classList add on a handle",
+                "var c = document.createElement('p'); c.classList.add('tag'); c.textContent = 'M8'; \
+                 document.getElementById('app').appendChild(c);",
+                "M8",
+            ),
+            (
+                "insertAdjacentHTML",
+                "document.getElementById('app').insertAdjacentHTML('beforeend', '<p>M9</p>');",
+                "M9",
+            ),
+            (
+                "append",
+                "var c = document.createElement('p'); c.textContent = 'M10'; \
+                 document.getElementById('app').append(c);",
+                "M10",
+            ),
+            (
+                "insertBefore an existing child",
+                "var c = document.createElement('p'); c.textContent = 'M11'; var f = document.getElementById('first'); \
+                 document.getElementById('app').insertBefore(c, f);",
+                "M11",
+            ),
+            (
+                "document.title",
+                "document.title = 'M12';",
+                "M12",
+            ),
+        ];
+
+        let mut holes: Vec<(&str, String)> = Vec::new();
+        for (idx, (label, script, needle)) in cases.iter().enumerate() {
+            let mut session = BrowserSession::new(format!("s_shapes_{idx}"));
+            session.load_html(
+                "https://probe.local/",
+                &format!(
+                    "<html><body><div id=\"app\"><p id=\"first\">first</p></div> \
+                     <script>{script}</script></body></html>"
+                ),
+            );
+            let text = session.page_text();
+            if !text.contains(needle) {
+                holes.push((*label, text.replace('\n', " | ")));
+            }
+        }
+        assert!(
+            holes.is_empty(),
+            "scripted DOM shapes that never reached the document: {holes:#?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "live network probe: JS-rendered career pages, run by hand"]
+    fn live_probe_script_rendered_career_pages() {
+        for url in [
+            "https://anyip.bamboohr.com/careers/24",
+            "https://boards.greenhouse.io/stripe",
+        ] {
+            let mut session = BrowserSession::new("live_probe".to_string());
+            match session.fetch_and_load(url) {
+                Ok(triples) => {
+                    let text = session.page_text();
+                    let observe = session.agent_observe();
+                    let all = format!("{text}\n{observe}");
+                    println!(
+                        "PROBE {url}\n  status={} triples={} page_text={} chars observe={} chars",
+                        session
+                            .last_status()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| "-".into()),
+                        triples.len(),
+                        text.chars().count(),
+                        observe.chars().count(),
+                    );
+                    // Does the posting's own vocabulary survive to the agent?
+                    for needle in ["Rust", "Engineer", "Kubernetes", "backend"] {
+                        println!("  contains {needle:?}: {}", all.contains(needle));
+                    }
+                    if let Some(line) = session
+                        .trace_collector
+                        .console_traces
+                        .iter()
+                        .map(|t| t.message.clone())
+                        .find(|m| m.starts_with("DOM sync:"))
+                    {
+                        println!("  {line}");
+                    }
+                    println!(
+                        "  shell note: {}",
+                        observe
+                            .lines()
+                            .find(|l| l.contains("script shell"))
+                            .unwrap_or("(none: the body had readable content)")
+                    );
+                    println!(
+                        "  text head: {}",
+                        text.chars()
+                            .take(220)
+                            .collect::<String>()
+                            .replace('\n', " | ")
+                    );
+                }
+                Err(e) => println!("PROBE {url}\n  fetch failed: {e:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn agent_navigate_base64_data_url_decodes_its_payload() {
         let mut session = BrowserSession::new("s40".to_string());
         // base64 of "<h2>H64</h2>"
@@ -3581,5 +4212,30 @@ mod agent_action_tests {
         assert!(!session.has_node(id + 1_000), "invented id must be refused");
         let blank = BrowserSession::new("s56".to_string());
         assert!(!blank.has_node(0), "no document loaded, so no nodes");
+    }
+
+    #[test]
+    fn status_is_absent_until_a_real_fetch_happens() {
+        let mut session = BrowserSession::new("s57".to_string());
+        assert_eq!(session.last_status(), None, "nothing fetched yet");
+
+        // load_html never touches the network, so it must not invent a status.
+        session.load_html("about:blank", "<h1>hi</h1>");
+        assert_eq!(session.last_status(), None);
+    }
+
+    #[test]
+    fn checked_fetch_passes_synthetic_documents_through() {
+        let mut session = BrowserSession::new("s58".to_string());
+        let (code, triples) = session
+            .fetch_and_load_checked("data:text/html,<h1>Offline</h1>")
+            .expect("a data: document is not an HTTP failure");
+        assert_eq!(code, 0, "0 means no response existed, not that one failed");
+        assert!(!triples.is_empty());
+        assert_eq!(
+            session.last_status(),
+            None,
+            "synthetic must not inherit a stale status"
+        );
     }
 }
