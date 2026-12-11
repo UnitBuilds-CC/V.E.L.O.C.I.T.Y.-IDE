@@ -23,6 +23,8 @@ pub(super) struct ElementReport {
     focused: bool,
     expanded: bool,
     checked: bool,
+    /// Link target; empty for non-links.
+    href: String,
 }
 
 #[derive(Serialize)]
@@ -90,6 +92,7 @@ pub(super) fn view_report(view: &NativeBrowserView) -> ViewReport {
                 focused: e.is_focused,
                 expanded: e.is_expanded,
                 checked: e.is_checked,
+                href: e.href.clone(),
             })
             .collect(),
     }
@@ -143,7 +146,7 @@ pub(super) fn render_view(view: &NativeBrowserView) -> String {
 /// missing from the other.
 pub(super) fn element_line(e: &NativeAomElement) -> String {
     format!(
-        "  [{}] {} \"{}\"{}{}{} (act {})\n",
+        "  [{}] {} \"{}\"{}{}{}{} (act {})\n",
         e.node_id,
         e.role,
         e.name,
@@ -151,6 +154,13 @@ pub(super) fn element_line(e: &NativeAomElement) -> String {
             String::new()
         } else {
             format!(" value=\"{}\"", e.value)
+        },
+        // A link's destination belongs in the line the agent reads: without it a
+        // job listing was visible as a title and unreachable as a target.
+        if e.href.is_empty() {
+            String::new()
+        } else {
+            format!(" href=\"{}\"", e.href)
         },
         if e.is_focused { " *focused*" } else { "" },
         // A ticked box has to be visible in the view: before this, the
@@ -344,4 +354,40 @@ pub(super) fn memory_snippet(text: &str) -> String {
         s.push('\u{2026}');
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn element(href: &str) -> NativeAomElement {
+        NativeAomElement {
+            node_id: 7,
+            aom_id: "node_7".to_string(),
+            role: "link".to_string(),
+            name: "Senior Rust Engineer".to_string(),
+            value: String::new(),
+            actionability: 100,
+            is_focused: false,
+            is_expanded: false,
+            is_checked: false,
+            href: href.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_link_line_carries_its_href() {
+        let line = element_line(&element("https://boards.greenhouse.io/stripe/jobs/8421413"));
+        assert!(
+            line.contains("href=\"https://boards.greenhouse.io/stripe/jobs/8421413\""),
+            "the agent-facing line must expose the target: {line}"
+        );
+        assert!(line.contains("Senior Rust Engineer"));
+    }
+
+    #[test]
+    fn a_node_without_a_target_emits_no_href() {
+        let line = element_line(&element(""));
+        assert!(!line.contains("href="), "empty href must not render: {line}");
+    }
 }

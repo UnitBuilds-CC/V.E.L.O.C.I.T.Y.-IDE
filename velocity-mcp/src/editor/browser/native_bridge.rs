@@ -33,6 +33,10 @@ pub struct NativeAomElement {
     /// so without this field the view could not tell a ticked box from an
     /// empty one (bug #52).
     pub is_checked: bool,
+    /// Link target for `<a>` elements, empty otherwise. Without this the agent could
+    /// see that a page listed "Senior Rust Engineer" as a link and still had no way
+    /// to reach it.
+    pub href: String,
 }
 
 /// A readable snapshot of the current page: where we are plus every actionable
@@ -572,6 +576,7 @@ impl NativeBrowserBridge {
                     is_focused: aom.is_focused,
                     is_expanded: aom.is_expanded,
                     is_checked: aom.is_checked,
+                    href: aom.href,
                 });
             }
         }

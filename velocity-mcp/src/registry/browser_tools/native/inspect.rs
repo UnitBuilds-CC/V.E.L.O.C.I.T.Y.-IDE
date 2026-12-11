@@ -154,6 +154,7 @@ pub(super) fn handle_inspect_tool(
                         "actionability": e.actionability,
                         "focused": e.is_focused,
                         "checked": e.is_checked,
+                        "href": e.href,
                     })
                 })
                 .collect();
