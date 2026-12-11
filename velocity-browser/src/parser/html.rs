@@ -195,6 +195,75 @@ impl HtmlParser {
         )
     }
 
+    /// HTML5 implied end tags: which start tags force the currently open element
+    /// to close before it is inserted.
+    ///
+    /// Without this, `<p>x<p>y` builds `y` as a *descendant* of the first `p`, and a
+    /// document whose closers are stripped (remoteok's API returns exactly that: 9,363
+    /// start tags, zero end tags) grows a chain as deep as it is long. That mis-nests
+    /// every downstream read - page text, the AOM the agent acts on, form fields - and
+    /// is also what overflows the stack in the recursive walks below.
+    fn implies_close(open_tag: &str, new_tag: &str) -> bool {
+        match open_tag {
+            "p" => matches!(
+                new_tag,
+                "address"
+                    | "article"
+                    | "aside"
+                    | "blockquote"
+                    | "details"
+                    | "div"
+                    | "dl"
+                    | "fieldset"
+                    | "figcaption"
+                    | "figure"
+                    | "footer"
+                    | "form"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "header"
+                    | "hgroup"
+                    | "hr"
+                    | "main"
+                    | "menu"
+                    | "nav"
+                    | "ol"
+                    | "p"
+                    | "pre"
+                    | "section"
+                    | "table"
+                    | "ul"
+            ),
+            "li" => new_tag == "li",
+            "dt" | "dd" => matches!(new_tag, "dt" | "dd"),
+            "option" => matches!(new_tag, "option" | "optgroup"),
+            "optgroup" => new_tag == "optgroup",
+            "tr" => new_tag == "tr",
+            "td" | "th" => matches!(new_tag, "td" | "th" | "tr"),
+            "thead" | "tbody" | "tfoot" => {
+                matches!(
+                    new_tag,
+                    "thead" | "tbody" | "tfoot" | "caption" | "colgroup"
+                )
+            }
+            _ => false,
+        }
+    }
+
+    /// Cap on open-element nesting, matching Chrome's 512.
+    ///
+    /// Every downstream walk over the tree - layout, markdown projection, form-field
+    /// collection, serialisation - is recursive, so tree depth is stack budget, and real
+    /// content reaches thousands of levels once unclosed inline tags are involved. Browsers
+    /// solve this by refusing to nest past a limit rather than by making every walker
+    /// iterative. Past this point elements are still created, so no text is lost; they just
+    /// attach as siblings instead of descendants.
+    const MAX_DOM_DEPTH: usize = 512;
+
     /// Faithful DOM construction driven by the HTML5 tokenizer.
     ///
     /// Produces the same `Vec<DomNode>` shape as [`HtmlParser::parse`] but with
@@ -222,6 +291,14 @@ impl HtmlParser {
         for tok in &tokens {
             match tok.kind {
                 TokenKind::StartTag => {
+                    // Close anything the new start tag implies, innermost first.
+                    while stack.len() > 1 {
+                        let top = *stack.last().unwrap();
+                        if !Self::implies_close(&nodes[top].tag_name, &tok.name) {
+                            break;
+                        }
+                        stack.pop();
+                    }
                     let parent = *stack.last().unwrap_or(&0);
                     let node_id = nodes.len();
                     nodes.push(DomNode {
@@ -234,7 +311,10 @@ impl HtmlParser {
                         parent: Some(parent),
                     });
                     nodes[parent].children.push(node_id);
-                    if !tok.self_closing && !Self::is_void_element(&tok.name) {
+                    if !tok.self_closing
+                        && !Self::is_void_element(&tok.name)
+                        && stack.len() < Self::MAX_DOM_DEPTH
+                    {
                         stack.push(node_id);
                     }
                 }
@@ -491,5 +571,116 @@ mod tests {
         }
         assert!(!HtmlParser::is_void_element("div"));
         assert!(!HtmlParser::is_void_element("span"));
+    }
+
+    /// Maximum element nesting depth, computed iteratively so the measurement
+    /// itself cannot be the thing under test.
+    fn max_depth(nodes: &[DomNode]) -> usize {
+        let mut best = 0usize;
+        let mut stack = vec![(0usize, 0usize)];
+        while let Some((id, depth)) = stack.pop() {
+            if nodes[id].node_type == NodeType::Element {
+                best = best.max(depth);
+            }
+            for &c in &nodes[id].children {
+                stack.push((c, depth + 1));
+            }
+        }
+        best
+    }
+
+    fn children_of(nodes: &[DomNode], id: usize) -> Vec<String> {
+        nodes[id]
+            .children
+            .iter()
+            .map(|&c| nodes[c].tag_name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn p_auto_closes_on_a_new_p() {
+        // Both belong to the body. Before this rule the second p was a descendant
+        // of the first, so a document of only <p> tags built a chain one deep per tag.
+        let nodes = HtmlParser::parse_html5("<body><p>one<p>two<p>three</body>");
+        let body = nodes.iter().find(|n| n.tag_name == "body").unwrap().id;
+        let kids = children_of(&nodes, body);
+        assert_eq!(kids.iter().filter(|t| *t == "p").count(), 3);
+        assert_eq!(
+            max_depth(&nodes),
+            2,
+            "three unclosed <p> must not nest three deep"
+        );
+    }
+
+    #[test]
+    fn p_closes_before_a_block_sibling() {
+        let nodes = HtmlParser::parse_html5("<body><p>text<div>box</div></body>");
+        let body = nodes.iter().find(|n| n.tag_name == "body").unwrap().id;
+        let kids = children_of(&nodes, body);
+        assert!(kids.contains(&"p".to_string()) && kids.contains(&"div".to_string()));
+        let div = nodes.iter().find(|n| n.tag_name == "div").unwrap();
+        assert_eq!(
+            div.parent,
+            Some(body),
+            "div must be a sibling of p, not inside it"
+        );
+    }
+
+    #[test]
+    fn list_items_and_table_cells_close_their_predecessors() {
+        let nodes = HtmlParser::parse_html5("<ul><li>a<li>b<li>c</ul>");
+        let ul = nodes.iter().find(|n| n.tag_name == "ul").unwrap().id;
+        assert_eq!(
+            children_of(&nodes, ul)
+                .iter()
+                .filter(|t| *t == "li")
+                .count(),
+            3
+        );
+
+        let rows = HtmlParser::parse_html5("<table><tr><td>a<td>b<tr><td>c</table>");
+        let depth = max_depth(&rows);
+        assert!(depth <= 5, "cells must not chain: depth {}", depth);
+    }
+
+    #[test]
+    fn div_still_nests_because_that_is_correct() {
+        // The rule must not over-apply: an unclosed div really is an ancestor.
+        let nodes = HtmlParser::parse_html5("<body><div>a<div>b<div>c</div></div></div></body>");
+        assert_eq!(max_depth(&nodes), 4);
+    }
+
+    #[test]
+    fn stripped_closers_no_longer_build_a_thousand_deep_chain() {
+        // The remoteok shape: thousands of start tags, no end tags at all.
+        let html = format!("<body>{}</body>", "<p>job".repeat(5_000));
+        let nodes = HtmlParser::parse_html5(&html);
+        assert_eq!(max_depth(&nodes), 2, "unclosed <p> must stay flat");
+        assert!(nodes.len() > 5_000);
+    }
+
+    #[test]
+    fn nesting_is_capped_so_recursive_walkers_have_a_bound() {
+        // Unclosed inline tags legitimately nest (no implied end tag), so depth cannot be
+        // fixed by parsing rules alone. Every downstream walker is recursive; this is the
+        // bound that keeps them off the stack, and it is what Chrome enforces at 512.
+        let html = format!("<body>{}</body>", "<span>x".repeat(9_000));
+        let nodes = HtmlParser::parse_html5(&html);
+        assert!(
+            max_depth(&nodes) <= HtmlParser::MAX_DOM_DEPTH + 2,
+            "depth {} exceeded the cap",
+            max_depth(&nodes)
+        );
+        // Content is flattened, never dropped.
+        let text: String = nodes
+            .iter()
+            .filter(|n| n.node_type == NodeType::Text)
+            .map(|n| n.text_content.as_str())
+            .collect();
+        assert_eq!(
+            text.matches('x').count(),
+            9_000,
+            "capping must not lose text"
+        );
     }
 }
