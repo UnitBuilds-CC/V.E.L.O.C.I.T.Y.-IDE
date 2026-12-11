@@ -25,6 +25,14 @@ unmaintained = "all"
 #     by a future version of Rust, so the real removal is a wasmer 5 -> 7
 #     upgrade, which changes the WASM runtime surface and needs its own
 #     validation pass.
+#   RUSTSEC-2026-0344 (ruzstd 0.5.0): decompression bomb. Transitive through
+#     wasmer-compiler 5.0.6 -> object 0.32.2, whose default features pull the
+#     zstd reader. `object` requires ^0.5.0 and ruzstd published nothing above
+#     0.5.0 in that line, so there is no in-range fix: removal needs the same
+#     wasmer 5 -> 7 upgrade already tracked for RUSTSEC-2026-0173. Exposure is
+#     bounded by the crate's role here - `object` is used to emit native code
+#     objects for compiled WASM, not to parse untrusted archives. Revisit when
+#     wasmer's dependency graph moves off ruzstd 0.5 or the read feature.
 ignore = [
     "RUSTSEC-2024-0437",
     "RUSTSEC-2026-0194",
@@ -35,6 +43,7 @@ ignore = [
     "RUSTSEC-2024-0320",
     "RUSTSEC-2026-0221",
     "RUSTSEC-2026-0173",
+    "RUSTSEC-2026-0344",
 ]
 
 [licenses]

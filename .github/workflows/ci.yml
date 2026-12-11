@@ -211,7 +211,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@cargo-audit
       - name: Run security audit
-        run: cargo audit
+        # ruzstd 0.5.0 has no patched release inside object's ^0.5.0 requirement
+        # (transitive via wasmer-compiler 5.0.6), so the only in-range fix is the
+        # wasmer upgrade already recorded in deny.toml. Kept in sync with that
+        # file's [advisories] ignore list; an exception here with no reason
+        # recorded in deny.toml is the drift this comment exists to prevent.
+        run: cargo audit --ignore RUSTSEC-2026-0344
 
   # ─── Dependency Policy (cargo-deny) ─────────────────────────────────────
   deny:
