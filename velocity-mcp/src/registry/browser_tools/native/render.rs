@@ -388,6 +388,9 @@ mod tests {
     #[test]
     fn a_node_without_a_target_emits_no_href() {
         let line = element_line(&element(""));
-        assert!(!line.contains("href="), "empty href must not render: {line}");
+        assert!(
+            !line.contains("href="),
+            "empty href must not render: {line}"
+        );
     }
 }
