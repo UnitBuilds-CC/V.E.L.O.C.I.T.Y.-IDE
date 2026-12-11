@@ -5,7 +5,10 @@
 //! The DOM state is thread-local, giving each interpreter instance its own
 //! isolated document — matching browser per-origin isolation.
 
+use crate::dom::DomTree;
 use crate::js::vm::JsValue;
+use crate::parser::html::DomNode as ParsedNode;
+use crate::parser::html::NodeType as ParsedType;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -13,6 +16,9 @@ use std::collections::HashMap;
 
 thread_local! {
     static DOM_NODES: RefCell<Vec<DomNode>> = const { RefCell::new(Vec::new()) };
+    /// The document as it looked when it was installed, so a write-back
+    /// can tell what the interpreter changed from what the bridge already wrote.
+    static DOM_SNAPSHOT: RefCell<Vec<DomNode>> = const { RefCell::new(Vec::new()) };
     static DOM_ROOT: RefCell<Option<usize>> = const { RefCell::new(None) };
     /// The node holding keyboard focus — backs `document.activeElement`.
     static FOCUSED_NODE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -1126,23 +1132,34 @@ pub(super) fn call_document_method(method: &str, args: &[JsValue]) -> JsValue {
     }
 }
 
+/// First element with this tag in document order.
+///
+/// `document.body` used to be `root.children[1]` and `document.head` was
+/// `root.children[0]`, which only holds for the synthetic html/head/body the
+/// arena conjures for itself. A real document that omits `<head>` returned
+/// `null` for `document.body`, so `document.body.appendChild(...)` vanished
+/// without an error - the quietest possible way to lose a render.
+fn find_element_by_tag(tag: &str) -> Option<usize> {
+    DOM_NODES.with(|nodes| {
+        nodes
+            .borrow()
+            .iter()
+            .position(|n| n.node_type == 1 && n.tag == tag)
+    })
+}
 /// Get a document property (body, head, documentElement, etc.)
 pub(super) fn get_document_property(prop: &str) -> JsValue {
     match prop {
         "body" => {
             let root = ensure_root();
-            let body = DOM_NODES.with(|nodes| {
-                let nodes = nodes.borrow();
-                nodes[root].children.get(1).copied()
-            });
+            let body = find_element_by_tag("body")
+                .or_else(|| DOM_NODES.with(|nodes| nodes.borrow()[root].children.get(1).copied()));
             body.map(element_handle).unwrap_or(JsValue::Null)
         }
         "head" => {
             let root = ensure_root();
-            let head = DOM_NODES.with(|nodes| {
-                let nodes = nodes.borrow();
-                nodes[root].children.first().copied()
-            });
+            let head = find_element_by_tag("head")
+                .or_else(|| DOM_NODES.with(|nodes| nodes.borrow()[root].children.first().copied()));
             head.map(element_handle).unwrap_or(JsValue::Null)
         }
         "documentElement" => {
@@ -3426,4 +3443,276 @@ fn remove_node_from_parent(node_id: usize) {
             node.parent = None;
         }
     });
+}
+
+/// Largest document copied into the arena. Above this the install is skipped
+/// and reported, rather than silently eating memory on a minified bundle.
+const MAX_INSTALLED_NODES: usize = 60_000;
+
+fn same_shape(a: &DomNode, b: &DomNode) -> bool {
+    a.tag == b.tag
+        && a.text_content == b.text_content
+        && a.node_type == b.node_type
+        && a.children == b.children
+        && a.parent == b.parent
+        && a.attributes == b.attributes
+}
+
+fn to_arena_node(p: &ParsedNode) -> DomNode {
+    DomNode {
+        tag: p.tag_name.clone(),
+        attributes: p.attributes.clone(),
+        children: p.children.clone(),
+        parent: p.parent,
+        text_content: p.text_content.clone(),
+        node_type: match p.node_type {
+            ParsedType::Document => 9,
+            ParsedType::Text => 3,
+            ParsedType::Element => 1,
+        },
+        event_listeners: HashMap::new(),
+    }
+}
+
+fn to_parsed_node(a: &DomNode, id: usize) -> ParsedNode {
+    ParsedNode {
+        id,
+        node_type: match a.node_type {
+            9 => ParsedType::Document,
+            3 => ParsedType::Text,
+            _ => ParsedType::Element,
+        },
+        tag_name: a.tag.clone(),
+        attributes: a.attributes.clone(),
+        text_content: a.text_content.clone(),
+        children: a.children.clone(),
+        parent: a.parent,
+    }
+}
+
+/// What a write-back actually did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SyncReport {
+    /// Arena edits copied into the document.
+    pub applied: usize,
+    /// Nodes the interpreter created that the document never had.
+    pub grafted: usize,
+    /// Nodes both representations changed; the bridge's answer wins.
+    pub conflicts: usize,
+    /// The document was too large to install, so nothing was synced.
+    pub skipped: bool,
+}
+
+/// Install the parsed document as the interpreter's live DOM.
+///
+/// Until now the arena started empty and `ensure_root` conjured a synthetic
+/// html/head/body, so `getElementById` could never find a server-rendered
+/// element and DOM built inside a function had nowhere real to go.
+pub fn install_document(tree: &DomTree) -> usize {
+    if tree.nodes.len() > MAX_INSTALLED_NODES {
+        return 0;
+    }
+    let arena: Vec<DomNode> = tree.nodes.iter().map(to_arena_node).collect();
+    let root = arena
+        .iter()
+        .position(|n| n.node_type == 1 && n.tag == "html");
+    let count = arena.len();
+    DOM_SNAPSHOT.with(|snap| *snap.borrow_mut() = arena.clone());
+    DOM_NODES.with(|nodes| *nodes.borrow_mut() = arena);
+    DOM_ROOT.with(|r| *r.borrow_mut() = root);
+    count
+}
+
+/// Merge the arena back into the document without discarding what the bridge
+/// already wrote there.
+///
+/// Replacing the node list wholesale was the mistake this guards against: the
+/// bridge mutates the document while the interpreter writes the arena, so a copy
+/// back erases the bridge's work and yields a plausible, stale page. Each node is
+/// therefore compared against the install snapshot, and only a side that changed
+/// on its own is allowed to win.
+pub fn reconcile_document(tree: &mut DomTree) -> SyncReport {
+    let mut rep = SyncReport::default();
+    let snap = DOM_SNAPSHOT.with(|s| s.borrow().clone());
+    if snap.is_empty() {
+        rep.skipped = tree.nodes.len() > MAX_INSTALLED_NODES;
+        return rep;
+    }
+    let arena = DOM_NODES.with(|n| n.borrow().clone());
+    let base = snap.len().min(arena.len()).min(tree.nodes.len());
+    let start = tree.nodes.len();
+    let mut remap: HashMap<usize, usize> = HashMap::new();
+    for (i, id) in (base..arena.len()).enumerate() {
+        remap.insert(id, start + i);
+    }
+    let fix = |p: usize| remap.get(&p).copied().unwrap_or(p);
+
+    for id in 0..base {
+        let now = to_arena_node(&tree.nodes[id]);
+        let tree_changed = !same_shape(&now, &snap[id]);
+        let arena_changed = !same_shape(&arena[id], &snap[id]);
+        if !arena_changed {
+            continue;
+        }
+        if tree_changed {
+            rep.conflicts += 1;
+            continue;
+        }
+        let mut node = to_parsed_node(&arena[id], id);
+        node.parent = arena[id].parent.map(fix);
+        node.children = arena[id].children.iter().copied().map(fix).collect();
+        tree.nodes[id] = node;
+        rep.applied += 1;
+    }
+
+    for id in base..arena.len() {
+        let new_id = start + (id - base);
+        let mut node = to_parsed_node(&arena[id], new_id);
+        node.parent = arena[id].parent.map(fix);
+        node.children = arena[id].children.iter().copied().map(fix).collect();
+        tree.nodes.push(node);
+        rep.grafted += 1;
+    }
+
+    // Mount every new node under its existing parent. Without this the grafted
+    // subtree has no path from the document root and the reachability filter
+    // would (correctly) hide it from every readable surface.
+    for id in base..arena.len() {
+        let new_id = start + (id - base);
+        if let Some(parent) = arena[id].parent {
+            if parent < base {
+                if let Some(p) = tree.nodes.get_mut(parent) {
+                    if !p.children.contains(&new_id) {
+                        p.children.push(new_id);
+                    }
+                }
+            }
+        }
+    }
+    // The document is authoritative again, so the arena must not outlive this
+    // script run. Leaving it populated meant the next page - or the next test on
+    // this thread - found a stale DOM it never installed.
+    DOM_SNAPSHOT.with(|snap| snap.borrow_mut().clear());
+    DOM_NODES.with(|nodes| nodes.borrow_mut().clear());
+    DOM_ROOT.with(|r| *r.borrow_mut() = None);
+    rep
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+    use crate::parser::html::HtmlParser;
+
+    fn tree(html: &str) -> DomTree {
+        DomTree::new(HtmlParser::parse_html5(html))
+    }
+
+    fn tree_index(t: &DomTree, tag: &str) -> usize {
+        t.nodes.iter().position(|n| n.tag_name == tag).expect(tag)
+    }
+
+    #[test]
+    fn the_installed_arena_holds_the_parsed_document() {
+        reset_dom();
+        let t = tree("<html><body><div id=\"server\">from the server</div></body></html>");
+        let installed = install_document(&t);
+        assert_eq!(installed, t.nodes.len());
+        let seen = DOM_NODES.with(|n| {
+            n.borrow()
+                .iter()
+                .any(|x| x.attributes.get("id").map(|v| v.as_str()) == Some("server"))
+        });
+        assert!(
+            seen,
+            "the arena must hold the real document, not a synthetic one"
+        );
+    }
+
+    #[test]
+    fn nodes_created_in_the_arena_are_grafted_and_mounted() {
+        reset_dom();
+        let mut t = tree("<html><body></body></html>");
+        install_document(&t);
+        let b = find_element_by_tag("body").expect("installed body");
+        let card = alloc_node(DomNode::new_element("section"));
+        let text = alloc_node(DomNode::new_text("built in the arena"));
+        DOM_NODES.with(|n| {
+            let mut n = n.borrow_mut();
+            n[card].children.push(text);
+            n[text].parent = Some(card);
+            n[b].children.push(card);
+            n[card].parent = Some(b);
+        });
+        let rep = reconcile_document(&mut t);
+        assert_eq!(rep.grafted, 2, "{rep:?}");
+        let tb = tree_index(&t, "body");
+        let sect = t
+            .nodes
+            .iter()
+            .position(|x| x.tag_name == "section")
+            .expect("section");
+        assert!(
+            t.nodes[tb].children.contains(&sect),
+            "grafted node was never mounted: {:?}",
+            t.nodes[tb].children
+        );
+        assert!(t
+            .nodes
+            .iter()
+            .any(|x| x.text_content == "built in the arena"));
+    }
+
+    #[test]
+    fn a_document_write_survives_the_write_back() {
+        reset_dom();
+        let mut t = tree("<html><body><div id=\"app\">old</div></body></html>");
+        install_document(&t);
+        let app = tree_index(&t, "div");
+        t.nodes[app].text_content = "bridge value".to_string();
+        let b = find_element_by_tag("body").unwrap();
+        DOM_NODES.with(|n| {
+            n.borrow_mut()[b]
+                .attributes
+                .insert("data-arena".to_string(), "1".to_string())
+        });
+        let rep = reconcile_document(&mut t);
+        assert_eq!(
+            t.nodes[app].text_content, "bridge value",
+            "the write-back discarded what the bridge had written: {rep:?}"
+        );
+        assert_eq!(rep.applied, 1, "the arena change was not merged: {rep:?}");
+        assert!(t.nodes[b].attributes.contains_key("data-arena"));
+    }
+
+    #[test]
+    fn both_sides_changing_leaves_the_document_winning() {
+        reset_dom();
+        let mut t = tree("<html><body><p>x</p></body></html>");
+        install_document(&t);
+        let p = tree_index(&t, "p");
+        t.nodes[p].text_content = "document wins".into();
+        DOM_NODES.with(|n| n.borrow_mut()[p].text_content = "arena loses".into());
+        let rep = reconcile_document(&mut t);
+        assert_eq!(t.nodes[p].text_content, "document wins");
+        assert_eq!(rep.conflicts, 1, "conflict was not counted: {rep:?}");
+    }
+
+    #[test]
+    fn the_arena_does_not_outlive_the_sync() {
+        reset_dom();
+        let mut t = tree("<html><body></body></html>");
+        install_document(&t);
+        reconcile_document(&mut t);
+        assert_eq!(
+            dom_node_count(),
+            0,
+            "the arena must be released after syncing"
+        );
+        let rep = reconcile_document(&mut t);
+        assert_eq!(
+            (rep.applied, rep.grafted, rep.conflicts),
+            (0, 0, 0),
+            "a second sync must have nothing to do: {rep:?}"
+        );
+    }
 }

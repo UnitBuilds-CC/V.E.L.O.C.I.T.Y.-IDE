@@ -12,13 +12,187 @@ use crate::js::vm::JsValue;
 use crate::parser::html::NodeType;
 use std::collections::HashMap;
 
+/// Split a script body into top-level statements on `;` that sit outside
+/// strings, comments and brackets. Boundaries inside `(...)`/`[`/`{` stay
+/// joined: `for (var i = 0; i < n; i++)` is one statement, not three, and the
+/// body of an `if` belongs to its header.
+///
+/// Returns an empty vector when there is nothing to gain (a single statement)
+/// or when the body is big enough that per-statement interpretation would cost
+/// more than it finds.
+pub fn split_top_level(src: &str) -> Vec<String> {
+    const MAX_FRAGMENTS: usize = 400;
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = src.chars().collect();
+    let mut i = 0;
+    let mut depth: i32 = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '"' || c == '\'' || c == '`' {
+            let quote = c;
+            cur.push(c);
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    cur.push(chars[i]);
+                    cur.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                cur.push(chars[i]);
+                if chars[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            while i < chars.len() && chars[i] != '\n' {
+                cur.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            while i < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                cur.push(chars[i]);
+                i += 1;
+            }
+            if i < chars.len() {
+                cur.push('*');
+                cur.push('/');
+                i += 2;
+            }
+            continue;
+        }
+        match c {
+            '(' | '[' | '{' => {
+                depth += 1;
+                cur.push(c);
+            }
+            ')' | ']' | '}' => {
+                depth -= 1;
+                cur.push(c);
+            }
+            ';' if depth <= 0 => {
+                flush_fragment(&mut out, &mut cur);
+            }
+            _ => cur.push(c),
+        }
+        i += 1;
+        if out.len() >= MAX_FRAGMENTS {
+            return Vec::new();
+        }
+    }
+    flush_fragment(&mut out, &mut cur);
+    if out.len() < 2 {
+        return Vec::new();
+    }
+    out
+}
+
+fn flush_fragment(out: &mut Vec<String>, cur: &mut String) {
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_string());
+    }
+    cur.clear();
+}
+
+/// Split `lhs = rhs` on the first top-level assignment `=`, ignoring
+/// `==`, `===`, `!=`, `<=`, `>=` and anything nested in brackets or a literal.
+pub fn split_assignment(stmt: &str) -> Option<(&str, &str)> {
+    let bytes: Vec<char> = stmt.chars().collect();
+    let mut depth: i32 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == '"' || c == '\'' || c == '`' {
+            let quote = c;
+            i += 1;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '=' if depth == 0 => {
+                let prev = if i > 0 { bytes[i - 1] } else { ' ' };
+                let next = bytes.get(i + 1).copied().unwrap_or(' ');
+                if prev != '=' && prev != '!' && prev != '<' && prev != '>' && next != '=' {
+                    return Some((&stmt[..i], &stmt[i + 1..]));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// A setter's right-hand side is only modelled when it is a literal.
+///
+/// `textContent = name` must not write the word `name` into the document: that
+/// reads as a successful render while showing the wrong thing. Unresolved
+/// shapes stay unhandled so the caller can bind them or fall through.
+fn literal_value(rhs: &str) -> Option<String> {
+    let t = rhs.trim().trim_end_matches(';').trim();
+    if t.starts_with('\'') || t.starts_with('"') || t.starts_with('`') {
+        let inner = t
+            .strip_prefix(t.chars().next().unwrap())
+            .and_then(|s| s.strip_suffix(t.chars().next().unwrap()))?;
+        return Some(inner.to_string());
+    }
+    if t.parse::<f64>().is_ok() || t == "true" || t == "false" {
+        return Some(t.to_string());
+    }
+    None
+}
+
 /// Try to evaluate `expr` as a native DOM operation.
 ///
 /// Returns `None` if the expression is not a recognized DOM access (so the
 /// caller can fall through to the JS expression evaluator). Returns
 /// `Some(Ok(..))`/`Some(Err(..))` when it *is* a DOM access.
 pub fn eval_dom(tree: &mut DomTree, expr: &str) -> Option<Result<JsValue, String>> {
+    eval_dom_scoped(tree, expr, &|_| None)
+}
+
+/// `resolve` looks up a bare identifier the script already bound, so a handle
+/// made earlier (`var card = document.createElement('p')`) can be handed back
+/// in (`app.appendChild(card)`, `card.textContent = ...`). Without it a node a
+/// script builds lives only in the interpreter's arena, and the document the
+/// agent reads never gains it.
+pub fn eval_dom_scoped(
+    tree: &mut DomTree,
+    expr: &str,
+    resolve: &dyn Fn(&str) -> Option<JsValue>,
+) -> Option<Result<JsValue, String>> {
     let expr = expr.trim();
+    // Callers hand over whole statements, terminator included. Every method arm
+    // below matches on a closing paren, so `removeAttribute('x');` could never
+    // resolve, and a setter kept the `;` inside the assigned text.
+    let expr = expr.strip_suffix(';').map(str::trim_end).unwrap_or(expr);
+
+    // document.title — read and written against the tree's <title> element, so
+    // the value scripts see is the one the parser found and vice versa.
+    if expr == "document.title" {
+        return Some(Ok(JsValue::String(read_title(tree))));
+    }
+    if let Some(val) = expr
+        .strip_prefix("document.title=")
+        .or_else(|| expr.strip_prefix("document.title ="))
+    {
+        let value = literal_value(val)?;
+        write_title(tree, &value);
+        return Some(Ok(JsValue::Undefined));
+    }
 
     // document.createElement('tag')
     if let Some(arg) = expr
@@ -135,7 +309,7 @@ pub fn eval_dom(tree: &mut DomTree, expr: &str) -> Option<Result<JsValue, String
         .strip_prefix(".appendChild(")
         .and_then(|s| s.strip_suffix(")"))
     {
-        if let Some(child_id) = parse_node_id_arg(arg.trim()) {
+        if let Some(child_id) = resolve_node_arg(arg.trim(), resolve) {
             tree.append_child(id, child_id);
             return Some(Ok(element_handle(child_id)));
         }
@@ -146,10 +320,51 @@ pub fn eval_dom(tree: &mut DomTree, expr: &str) -> Option<Result<JsValue, String
         .strip_prefix(".removeChild(")
         .and_then(|s| s.strip_suffix(")"))
     {
-        if let Some(child_id) = parse_node_id_arg(arg.trim()) {
+        if let Some(child_id) = resolve_node_arg(arg.trim(), resolve) {
             tree.remove_child(id, child_id);
             return Some(Ok(element_handle(child_id)));
         }
+    }
+
+    // Method: insertAdjacentHTML(position, html)
+    if let Some(args) = rest
+        .strip_prefix(".insertAdjacentHTML(")
+        .and_then(|s| s.strip_suffix(")"))
+    {
+        if let Some((pos_arg, html_arg)) = args.split_once(',') {
+            let position = unquote(pos_arg).to_lowercase();
+            let html = literal_value(html_arg)?;
+            // `beforebegin`/`afterend` splice into the parent at an offset the
+            // bridge has no notion of; leaving them unmodelled is honest, while
+            // rendering them at the wrong place would not be.
+            if !matches!(position.as_str(), "beforeend" | "afterbegin") {
+                return None;
+            }
+            // Parse into a throwaway holder, then move the real nodes, so the
+            // ids the script already holds stay valid.
+            let holder = tree.create_element("div");
+            tree.set_inner_html(holder, &html);
+            let moved: Vec<usize> = tree
+                .get_node(holder)
+                .map(|n| n.children.clone())
+                .unwrap_or_default();
+            let existing: Vec<usize> = tree
+                .get_node(id)
+                .map(|n| n.children.clone())
+                .unwrap_or_default();
+            for &child in &moved {
+                tree.append_child(id, child);
+            }
+            if position == "afterbegin" {
+                if let Some(node) = tree.get_node_mut(id) {
+                    let mut ordered = moved.clone();
+                    ordered.extend(existing.into_iter().filter(|c| !moved.contains(c)));
+                    node.children = ordered;
+                }
+            }
+            return Some(Ok(JsValue::Undefined));
+        }
+        return Some(Err("insertAdjacentHTML: invalid arguments".to_string()));
     }
 
     // Method: insertBefore(new, ref)
@@ -159,8 +374,8 @@ pub fn eval_dom(tree: &mut DomTree, expr: &str) -> Option<Result<JsValue, String
     {
         if let Some((new_arg, ref_arg)) = args.split_once(',') {
             if let (Some(new_id), Some(ref_id)) = (
-                parse_node_id_arg(new_arg.trim()),
-                parse_node_id_arg(ref_arg.trim()),
+                resolve_node_arg(new_arg.trim(), resolve),
+                resolve_node_arg(ref_arg.trim(), resolve),
             ) {
                 tree.insert_before(id, new_id, ref_id);
                 return Some(Ok(element_handle(new_id)));
@@ -263,23 +478,135 @@ pub fn eval_dom(tree: &mut DomTree, expr: &str) -> Option<Result<JsValue, String
         .strip_prefix(".innerHTML=")
         .or_else(|| rest.strip_prefix(".innerHTML ="))
     {
-        let html = unquote(val_part.trim());
+        let html = literal_value(val_part)?;
         tree.set_inner_html(id, &html);
         return Some(Ok(JsValue::Undefined));
     }
 
-    // Property setter: .textContent = '...'
-    if let Some(val_part) = rest
-        .strip_prefix(".textContent=")
-        .or_else(|| rest.strip_prefix(".textContent ="))
+    // Property setter: .textContent / .innerText = '...'
+    if let Some(val_part) = [
+        ".textContent=",
+        ".textContent =",
+        ".innerText=",
+        ".innerText =",
+    ]
+    .iter()
+    .find_map(|p| rest.strip_prefix(p))
     {
-        let text = unquote(val_part.trim());
+        let text = literal_value(val_part)?;
         // Clear children and add text node
         if let Some(node) = tree.get_node_mut(id) {
             node.children.clear();
         }
         let text_id = tree.create_text_node(&text);
         tree.append_child(id, text_id);
+        return Some(Ok(JsValue::Undefined));
+    }
+
+    // IDL property setters: `input.value = 'x'`, `box.checked = true`,
+    // `el.hidden = false`. These are what a form-driving script writes, and every
+    // one of them used to fall through to the arena - a filled-in form still read
+    // to the agent as an empty one.
+    for (prop, attr, is_flag) in [
+        (".value", "value", false),
+        (".href", "href", false),
+        (".src", "src", false),
+        (".alt", "alt", false),
+        (".title", "title", false),
+        (".placeholder", "placeholder", false),
+        (".id", "id", false),
+        (".checked", "checked", true),
+        (".disabled", "disabled", true),
+        (".hidden", "hidden", true),
+        (".required", "required", true),
+        (".readOnly", "readonly", true),
+    ] {
+        let eq = format!("{prop}=");
+        let spaced = format!("{prop} =");
+        if let Some(val_part) = rest
+            .strip_prefix(&eq)
+            .or_else(|| rest.strip_prefix(&spaced))
+        {
+            let raw = literal_value(val_part)?;
+            let on = !(raw == "false" || raw == "0" || raw.is_empty());
+            if let Some(node) = tree.get_node_mut(id) {
+                if is_flag {
+                    if on {
+                        node.attributes.insert(attr.to_string(), "true".to_string());
+                    } else {
+                        node.attributes.remove(attr);
+                    }
+                } else {
+                    node.attributes.insert(attr.to_string(), raw);
+                }
+            }
+            return Some(Ok(JsValue::Undefined));
+        }
+    }
+
+    // Method: append(nodeOrText, ...) — variadic mount at the end, accepting
+    // strings as well as element handles the way the real method does.
+    if let Some(args) = rest
+        .strip_prefix(".append(")
+        .and_then(|s| s.strip_suffix(")"))
+    {
+        let mut mounted: Vec<usize> = Vec::new();
+        for arg in args.split(',') {
+            let a = arg.trim();
+            if let Some(cid) = resolve_node_arg(a, resolve) {
+                tree.append_child(id, cid);
+                mounted.push(cid);
+            } else if let Some(lit) = literal_value(a) {
+                let t = tree.create_text_node(&lit);
+                tree.append_child(id, t);
+                mounted.push(t);
+            }
+        }
+        if mounted.is_empty() {
+            return Some(Err("append: nothing to mount".to_string()));
+        }
+        return Some(Ok(element_handle(mounted[0])));
+    }
+
+    // Method: prepend(child) — mount at the front, not the back.
+    if let Some(arg) = rest
+        .strip_prefix(".prepend(")
+        .and_then(|s| s.strip_suffix(")"))
+    {
+        if let Some(child_id) = resolve_node_arg(arg, resolve) {
+            tree.append_child(id, child_id);
+            if let Some(node) = tree.get_node_mut(id) {
+                if let Some(pos) = node.children.iter().position(|&c| c == child_id) {
+                    let moved = node.children.remove(pos);
+                    node.children.insert(0, moved);
+                }
+            }
+            return Some(Ok(element_handle(child_id)));
+        }
+    }
+
+    // Method: replaceChildren(child, ...)
+    if let Some(args) = rest
+        .strip_prefix(".replaceChildren(")
+        .and_then(|s| s.strip_suffix(")"))
+    {
+        let mut kids: Vec<usize> = Vec::new();
+        for arg in args.split(',') {
+            if let Some(cid) = resolve_node_arg(arg, resolve) {
+                kids.push(cid);
+            }
+        }
+        if kids.is_empty() {
+            return Some(Err("replaceChildren: no resolvable children".to_string()));
+        }
+        for &k in &kids {
+            tree.append_child(id, k);
+        }
+        // The replaced children stay in the arena of the tree but leave the
+        // child list, so no readable surface can still reach them.
+        if let Some(node) = tree.get_node_mut(id) {
+            node.children = kids.clone();
+        }
         return Some(Ok(JsValue::Undefined));
     }
 
@@ -364,8 +691,8 @@ pub fn eval_dom(tree: &mut DomTree, expr: &str) -> Option<Result<JsValue, String
     {
         if let Some((new_arg, old_arg)) = args.split_once(',') {
             if let (Some(new_id), Some(old_id)) = (
-                parse_node_id_arg(new_arg.trim()),
-                parse_node_id_arg(old_arg.trim()),
+                resolve_node_arg(new_arg.trim(), resolve),
+                resolve_node_arg(old_arg.trim(), resolve),
             ) {
                 tree.replace_child(id, new_id, old_id);
                 return Some(Ok(element_handle(old_id)));
@@ -378,6 +705,14 @@ pub fn eval_dom(tree: &mut DomTree, expr: &str) -> Option<Result<JsValue, String
         ".value" => Some(Ok(read_attr(tree, id, "value"))),
         ".id" => Some(Ok(read_attr(tree, id, "id"))),
         ".className" => Some(Ok(read_attr(tree, id, "class"))),
+        // Reflection getters: a script that sets `el.hidden = true` (or a test
+        // that asks what the page now says) must read back the same answer the
+        // document holds, not `undefined` from a model that ignored the write.
+        ".checked" => Some(Ok(JsValue::Boolean(has_attr(tree, id, "checked")))),
+        ".disabled" => Some(Ok(JsValue::Boolean(has_attr(tree, id, "disabled")))),
+        ".hidden" => Some(Ok(JsValue::Boolean(has_attr(tree, id, "hidden")))),
+        ".required" => Some(Ok(JsValue::Boolean(has_attr(tree, id, "required")))),
+        ".readOnly" => Some(Ok(JsValue::Boolean(has_attr(tree, id, "readonly")))),
         ".tagName" | ".nodeName" => Some(Ok(tree
             .get_node(id)
             .map(|n| JsValue::String(n.tag_name.to_uppercase()))
@@ -417,20 +752,33 @@ fn get_sibling(tree: &DomTree, node_id: usize, offset: i32) -> Option<usize> {
     }
 }
 
-/// Try to parse a node id from an argument that could be a number or a handle reference.
-fn parse_node_id_arg(s: &str) -> Option<usize> {
-    // Direct numeric id
-    if let Ok(id) = s.parse::<usize>() {
+/// A node argument is either a numeric id or a binding the script made.
+fn resolve_node_arg(s: &str, resolve: &dyn Fn(&str) -> Option<JsValue>) -> Option<usize> {
+    if let Ok(id) = s.trim().parse::<usize>() {
         return Some(id);
     }
-    // Could be a variable reference — we can't resolve that here
-    None
+    match resolve(s.trim())? {
+        JsValue::Object(fields) => match fields.get("__node_id__") {
+            Some(JsValue::Number(n)) => Some(*n as usize),
+            _ => None,
+        },
+        JsValue::Number(n) => Some(n as usize),
+        _ => None,
+    }
 }
 
 /// Resolve the leading `document.getElementById(..)` / `document.querySelector(..)`
 /// call in `expr`, returning the matched node id (if any) and the remainder of
 /// the expression after the call (e.g. `.textContent`).
 fn parse_target<'a>(tree: &DomTree, expr: &'a str) -> Option<(Option<usize>, &'a str)> {
+    // A handle the bridge resolved earlier, written `__node(12).textContent`.
+    // Script variables are bound in the VM, so it substitutes the id here and
+    // the tree stays the only place a node can live.
+    if let Some(rest) = expr.strip_prefix("__node(") {
+        let close = rest.find(')')?;
+        let id = rest[..close].trim().parse::<usize>().ok();
+        return Some((id, &rest[close + 1..]));
+    }
     for method in ["getElementById", "querySelector"] {
         let prefix = format!("document.{}(", method);
         if let Some(rel) = expr.strip_prefix(&prefix) {
@@ -444,7 +792,69 @@ fn parse_target<'a>(tree: &DomTree, expr: &'a str) -> Option<(Option<usize>, &'a
             return Some((node_id, &rel[close + 1..]));
         }
     }
+    // The document's own structural nodes. A SPA mount is usually
+    // `document.body.innerHTML = ...` or an appendChild on `#root`; without these
+    // targets the statement leaves the Rust DOM model entirely and its effect
+    // disappears from page_text, the AOM and layout.
+    for (prefix, tag) in [
+        ("document.body", "body"),
+        ("document.head", "head"),
+        ("document.documentElement", "html"),
+    ] {
+        if let Some(rel) = expr.strip_prefix(prefix) {
+            if !(rel.is_empty() || rel.starts_with(['.', '=', ' '])) {
+                continue;
+            }
+            let node_id = tree
+                .nodes
+                .iter()
+                .find(|n| n.node_type == NodeType::Element && n.tag_name == tag)
+                .map(|n| n.id);
+            return Some((node_id, rel));
+        }
+    }
     None
+}
+
+/// The document's `<title>` element, if the tree carries one.
+fn title_node(tree: &DomTree) -> Option<usize> {
+    tree.nodes
+        .iter()
+        .find(|n| n.node_type == NodeType::Element && n.tag_name == "title")
+        .map(|n| n.id)
+}
+
+fn read_title(tree: &DomTree) -> String {
+    title_node(tree)
+        .map(|id| text_content(tree, id))
+        .unwrap_or_default()
+}
+
+/// Replace the document title, synthesizing `<title>` (and anchoring it under
+/// `<head>`) when the markup never had one.
+fn write_title(tree: &mut DomTree, value: &str) {
+    if let Some(id) = title_node(tree) {
+        if let Some(node) = tree.get_node_mut(id) {
+            node.children.clear();
+        }
+        let text = tree.create_text_node(value);
+        tree.append_child(id, text);
+        return;
+    }
+    let title = tree.create_element("title");
+    let text = tree.create_text_node(value);
+    tree.append_child(title, text);
+    let parent = head_node(tree).or_else(|| tree.nodes.first().map(|n| n.id));
+    if let Some(parent) = parent {
+        tree.append_child(parent, title);
+    }
+}
+
+fn head_node(tree: &DomTree) -> Option<usize> {
+    tree.nodes
+        .iter()
+        .find(|n| n.node_type == NodeType::Element && n.tag_name == "head")
+        .map(|n| n.id)
 }
 
 fn find_by_id(tree: &DomTree, id: &str) -> Option<usize> {
@@ -507,6 +917,12 @@ fn read_attr(tree: &DomTree, id: usize, key: &str) -> JsValue {
         .unwrap_or(JsValue::String(String::new()))
 }
 
+fn has_attr(tree: &DomTree, id: usize, key: &str) -> bool {
+    tree.get_node(id)
+        .map(|n| n.attributes.contains_key(key))
+        .unwrap_or(false)
+}
+
 fn element_handle(id: usize) -> JsValue {
     let mut obj = HashMap::new();
     obj.insert("__node_id__".to_string(), JsValue::Number(id as f64));
@@ -524,6 +940,164 @@ mod tests {
 
     fn tree(html: &str) -> DomTree {
         DomTree::new(HtmlParser::parse_html5(html))
+    }
+
+    fn eval(t: &mut DomTree, s: &str) -> JsValue {
+        eval_dom(t, s)
+            .unwrap_or_else(|| panic!("not handled by the DOM bridge: {s}"))
+            .unwrap_or_else(|e| panic!("DOM error for {s}: {e}"))
+    }
+
+    #[test]
+    fn top_level_splitting_keeps_bracketed_semicolons_whole() {
+        let parts = split_top_level("var n = 0; el.textContent = 'x'; document.title = 'T';");
+        assert_eq!(parts.len(), 3, "{parts:?}");
+        assert_eq!(parts[0], "var n = 0");
+        assert_eq!(parts[1], "el.textContent = 'x'");
+        assert_eq!(parts[2], "document.title = 'T'");
+
+        // The semicolons in a `for` header and in its body belong to the loop.
+        // Splitting them would execute a half statement, which is worse than
+        // not modelling the loop at all.
+        let loop_only = split_top_level("for (var i = 0; i < 3; i++) { tick(i); }");
+        assert!(loop_only.is_empty(), "loop split into {loop_only:?}");
+    }
+
+    #[test]
+    fn splitting_ignores_semicolons_inside_strings_and_comments() {
+        let parts = split_top_level("var a = 'x;y'; var b = /* ; */ 2;");
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert_eq!(parts[0], "var a = 'x;y'");
+    }
+
+    #[test]
+    fn a_single_statement_body_is_not_split() {
+        // Returning nothing means the caller keeps its one-shot path rather than
+        // paying for a loop that can only run once.
+        assert!(split_top_level("var a = 1;").is_empty());
+    }
+
+    #[test]
+    fn an_unresolved_identifier_is_never_written_as_its_own_name() {
+        let mut t = tree("<div id=\"app\">old</div>");
+        assert!(
+            eval_dom(
+                &mut t,
+                "document.getElementById('app').textContent = payload"
+            )
+            .is_none(),
+            "a bare identifier must not be modelled as a literal"
+        );
+        let got = eval_dom(&mut t, "document.getElementById('app').textContent")
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&got, JsValue::String(s) if s == "old"),
+            "the variable name landed in the document: {got:?}"
+        );
+    }
+
+    #[test]
+    fn a_script_body_splits_and_only_a_bound_write_reaches_the_tree() {
+        let mut t = tree("<div id=\"app\"></div>");
+        let parts = split_top_level(
+            "var name = 'Rust Engineer'; document.getElementById('app').textContent = name;",
+        );
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        // The binding belongs to the interpreter; the DOM model has no scope.
+        assert!(eval_dom(&mut t, &parts[0]).is_none());
+        // Unresolved, the write must not land at all rather than land wrong.
+        assert!(eval_dom(&mut t, &parts[1]).is_none());
+        // Resolved by the caller into the script's own value, it does.
+        assert!(eval_dom(
+            &mut t,
+            "document.getElementById('app').textContent = 'Rust Engineer'",
+        )
+        .is_some());
+        let got = eval_dom(&mut t, "document.getElementById('app').textContent")
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&got, JsValue::String(s) if s == "Rust Engineer"),
+            "the tree never got the script's value: {got:?}"
+        );
+    }
+
+    #[test]
+    fn document_title_reads_the_parsed_head() {
+        let mut t = tree("<html><head><title>AnyIP Careers</title></head><body></body></html>");
+        assert!(
+            matches!(&eval(&mut t, "document.title"), JsValue::String(s) if s == "AnyIP Careers")
+        );
+    }
+
+    #[test]
+    fn document_title_writes_back_into_the_head() {
+        let mut t = tree("<html><head><title>Old</title></head><body></body></html>");
+        eval(&mut t, "document.title = 'Renamed';");
+        assert!(matches!(&eval(&mut t, "document.title"), JsValue::String(s) if s == "Renamed"));
+    }
+
+    #[test]
+    fn a_title_the_markup_never_had_is_synthesized_on_write() {
+        let mut t = tree("<html><body><p>Hi</p></body></html>");
+        assert!(matches!(&eval(&mut t, "document.title"), JsValue::String(s) if s.is_empty()));
+        eval(&mut t, "document.title = 'Added by script'");
+        assert!(
+            matches!(&eval(&mut t, "document.title"), JsValue::String(s) if s == "Added by script")
+        );
+    }
+
+    #[test]
+    fn a_statement_terminator_never_leaks_into_assigned_text() {
+        let mut t = tree("<div id=\"app\"></div>");
+        eval(
+            &mut t,
+            "document.getElementById('app').textContent = 'Rendered by script';",
+        );
+        let got = eval(&mut t, "document.getElementById('app').textContent");
+        assert!(
+            matches!(&got, JsValue::String(s) if s == "Rendered by script"),
+            "trailing semicolon survived: {got:?}"
+        );
+    }
+
+    #[test]
+    fn a_method_call_with_a_terminator_still_resolves_natively() {
+        let mut t = tree("<button id=\"go\">Go</button>");
+        eval(
+            &mut t,
+            "document.getElementById('go').setAttribute('disabled', 'true');",
+        );
+        let got = eval(
+            &mut t,
+            "document.getElementById('go').getAttribute('disabled')",
+        );
+        assert!(
+            matches!(&got, JsValue::String(s) if s == "true"),
+            "the `;` pushed this past the DOM bridge: {got:?}"
+        );
+    }
+
+    #[test]
+    fn writing_through_document_body_lands_in_the_tree() {
+        let mut t = tree("<html><body></body></html>");
+        eval(
+            &mut t,
+            "document.body.innerHTML = '<p>Mounted by script</p>'",
+        );
+        assert!(
+            t.nodes.iter().any(|n| n.tag_name == "p"),
+            "body.innerHTML never reached the tree"
+        );
+    }
+
+    #[test]
+    fn a_document_prefix_that_is_not_a_target_stays_unhandled() {
+        // `document.bodyStyle` must not be mistaken for `document.body`, or a
+        // plain global read resolves to a node the script never named.
+        let mut t = tree("<html><body></body></html>");
+        assert!(eval_dom(&mut t, "document.bodyStyle.color").is_none());
     }
 
     #[test]

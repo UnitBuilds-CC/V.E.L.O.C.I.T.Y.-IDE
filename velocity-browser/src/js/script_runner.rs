@@ -274,6 +274,12 @@ pub fn execute_page_scripts_full(
     // leak into one another across navigations on a reused thread.
     crate::js::interpreter::reset_page_state();
 
+    // Make the parsed document the interpreter's live DOM. The bridge already
+    // mutates that document in place for top-level statements, but every
+    // framework renders from inside a function, and until the real tree was
+    // installed those calls built nodes in an arena nobody read.
+    let installed = crate::js::interpreter::install_document(tree);
+
     let script_nodes = find_script_nodes(tree);
     let mut deferred: Vec<String> = Vec::new();
 
@@ -324,6 +330,22 @@ pub fn execute_page_scripts_full(
         }
     }
 
+    let sync = crate::js::interpreter::reconcile_document(tree);
+    trace.record_console(
+        "info",
+        &format!(
+            "DOM sync: installed {}, applied {}, grafted {}, conflicts {}{}",
+            installed,
+            sync.applied,
+            sync.grafted,
+            sync.conflicts,
+            if sync.skipped {
+                ", install skipped: document too large"
+            } else {
+                ""
+            }
+        ),
+    );
     trace.record_console(
         "info",
         &format!("Full script pipeline complete for {}", current_url),

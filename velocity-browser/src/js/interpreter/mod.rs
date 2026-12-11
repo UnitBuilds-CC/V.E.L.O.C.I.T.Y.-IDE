@@ -9,6 +9,7 @@ mod console;
 mod constructors;
 mod core_methods;
 mod dom_bridge;
+pub use dom_bridge::{install_document, reconcile_document, SyncReport};
 mod eval;
 mod eval_script;
 mod function;

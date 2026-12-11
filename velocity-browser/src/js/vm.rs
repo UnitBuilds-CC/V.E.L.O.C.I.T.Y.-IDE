@@ -572,9 +572,130 @@ impl JsVirtualMachine {
             return Ok(JsValue::Undefined);
         }
 
-        // DOM access/mutation is modeled natively in Rust:
-        if let Some(result) = crate::js::dom_api::eval_dom(tree, statement) {
+        // A script body is usually several statements, while every arm of the
+        // native DOM model matches a single expression. Handed the whole blob,
+        // nothing matched, the write fell to the interpreter's separate arena
+        // and the page kept rendering its pre-script markup without complaint.
+        let fragments = crate::js::dom_api::split_top_level(statement);
+        if fragments.is_empty() {
+            return self.eval_single(tree, statement);
+        }
+        // Source order is the semantics: an earlier `var` has to be bound
+        // before a later statement reads it.
+        let mut last = JsValue::Undefined;
+        for fragment in &fragments {
+            // Same grace a whole script already gets: one unparseable statement
+            // must not abort the ones after it.
+            if let Ok(value) = self.eval_single(tree, fragment) {
+                last = value;
+            }
+        }
+        Ok(last)
+    }
+
+    /// Rewrite `el.textContent = someName` into a literal assignment when
+    /// `someName` is a binding this script already made. Without it the native
+    /// model would store the word "someName" in the document - a render that
+    /// looks successful and shows the wrong thing.
+    fn bind_identifier_rhs(&self, stmt: &str) -> Option<String> {
+        let (lhs, rhs) = crate::js::dom_api::split_assignment(stmt)?;
+        if !(lhs.contains(".textContent")
+            || lhs.contains(".innerText")
+            || lhs.contains(".innerHTML")
+            || lhs.contains("document.title"))
+        {
+            return None;
+        }
+        let name = rhs.trim();
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+        {
+            return None;
+        }
+        let text = match self.global_scope.get(name)? {
+            JsValue::String(s) if !s.contains('\'') && !s.contains('\n') => s.clone(),
+            JsValue::Number(n) => n.to_string(),
+            JsValue::Boolean(b) => b.to_string(),
+            _ => return None,
+        };
+        Some(format!("{} = '{}'", lhs.trim(), text))
+    }
+
+    /// Rewrite a leading bound handle (`card.textContent = 'x'`) into the
+    /// `__node(id)` form the bridge addresses, so a node a script created is
+    /// written in the document rather than in the interpreter's arena.
+    fn materialize_handle(&self, stmt: &str) -> Option<String> {
+        let end = stmt.find(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')?;
+        let name = &stmt[..end];
+        if name.is_empty() {
+            return None;
+        }
+        let id = match self.global_scope.get(name)? {
+            JsValue::Object(fields) => match fields.get("__node_id__") {
+                Some(JsValue::Number(n)) => *n as usize,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(format!("__node({}){}", id, &stmt[end..]))
+    }
+
+    /// `var card = document.createElement('p')` keeps the new element in the
+    /// tree and records its id, so the statements that follow address a real
+    /// node. Left to the interpreter the element lands in the arena instead and
+    /// the page the agent reads never receives it.
+    fn bind_dom_factory(&mut self, tree: &mut DomTree, stmt: &str) -> Option<JsValue> {
+        let (lhs, rhs) = crate::js::dom_api::split_assignment(stmt)?;
+        let name = lhs
+            .trim()
+            .trim_start_matches("var ")
+            .trim_start_matches("let ")
+            .trim_start_matches("const ")
+            .trim();
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+        {
+            return None;
+        }
+        let rhs = rhs.trim().trim_end_matches(';').trim();
+        if rhs.is_empty() {
+            return None;
+        }
+        // Bind whatever the DOM bridge can answer to, not only element creation:
+        // `var card = document.createElement('p')` and `var first =
+        // document.getElementById('list')` are both the script's handle on a tree
+        // node, and an unbound handle makes the next statement a quiet no-op.
+        let scope = self.global_scope.clone();
+        let lookup = |n: &str| scope.get(n).cloned();
+        let value = crate::js::dom_api::eval_dom_scoped(tree, rhs, &lookup)?.ok()?;
+        self.global_scope.insert(name.to_string(), value.clone());
+        Some(value)
+    }
+
+    fn eval_single(&mut self, tree: &mut DomTree, statement: &str) -> Result<JsValue, String> {
+        let statement = statement.trim();
+        if statement.is_empty() {
+            return Ok(JsValue::Undefined);
+        }
+
+        let bound = self.bind_identifier_rhs(statement);
+        let dom_expr = bound.as_deref().unwrap_or(statement);
+        let materialized = self.materialize_handle(dom_expr);
+        let dom_expr = materialized.as_deref().unwrap_or(dom_expr);
+
+        // DOM access/mutation is modeled natively in Rust. The resolver lets a
+        // handle bound earlier in the same body name a real tree node.
+        let lookup = |name: &str| self.global_scope.get(name).cloned();
+        if let Some(result) = crate::js::dom_api::eval_dom_scoped(tree, dom_expr, &lookup) {
             return result;
+        }
+
+        if let Some(handle) = self.bind_dom_factory(tree, statement) {
+            return Ok(handle);
         }
 
         // Sync scope_ref with global_scope for backward compat
