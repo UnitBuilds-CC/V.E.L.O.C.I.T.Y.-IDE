@@ -46,6 +46,11 @@ pub struct Html5Tokenizer {
 }
 
 impl Html5Tokenizer {
+    /// Elements whose content is text rather than markup.
+    fn is_raw_text(tag: &str) -> bool {
+        matches!(tag, "script" | "style" | "textarea" | "title")
+    }
+
     pub fn new(input: &str) -> Self {
         Self {
             chars: input.chars().collect(),
@@ -54,6 +59,42 @@ impl Html5Tokenizer {
         }
     }
 
+    /// Consume a raw-text element body verbatim up to its end tag and emit it
+    /// as one character token. The cursor is left on the `<` of the closing tag
+    /// (minus the loop's own increment) so the normal end-tag path still runs.
+    fn drain_raw_text(&mut self, tag: &str, tokens: &mut Vec<Html5Token>) {
+        let start = (self.pos + 1).min(self.chars.len());
+        let mut end = self.chars.len();
+        let mut i = start;
+        while i + 1 < self.chars.len() {
+            if self.chars[i] == '<' && self.chars[i + 1] == '/' {
+                let matched = tag.chars().enumerate().all(|(k, c)| {
+                    i + 2 + k < self.chars.len() && self.chars[i + 2 + k].to_ascii_lowercase() == c
+                });
+                if matched {
+                    end = i;
+                    break;
+                }
+            }
+            i += 1;
+        }
+        if end > start {
+            let body: String = self.chars[start..end].iter().collect();
+            tokens.push(Html5Token {
+                kind: TokenKind::Character,
+                name: String::new(),
+                attributes: HashMap::new(),
+                data: body,
+                self_closing: false,
+            });
+        }
+        self.state = Html5State::Data;
+        if end >= self.chars.len() {
+            self.pos = self.chars.len();
+        } else {
+            self.pos = end.saturating_sub(1);
+        }
+    }
     pub fn tokenize(&mut self) -> Vec<Html5Token> {
         let mut tokens = Vec::new();
         let len = self.chars.len();
@@ -136,6 +177,13 @@ impl Html5Tokenizer {
                             data: String::new(),
                             self_closing,
                         });
+                        // Raw-text elements hold text, not markup: the body is read verbatim
+                        // to the matching end tag. Without this, `innerHTML = '<div>..</div>'`
+                        // inside an inline script was cut into tags, so the engine executed a
+                        // truncated statement and the page looked like it rendered nothing.
+                        if !is_end_tag && Self::is_raw_text(&current_tag) {
+                            self.drain_raw_text(&current_tag, &mut tokens);
+                        }
                         self_closing = false;
                         self.state = Html5State::Data;
                     } else {
@@ -157,6 +205,13 @@ impl Html5Tokenizer {
                             data: String::new(),
                             self_closing,
                         });
+                        // Raw-text elements hold text, not markup: the body is read verbatim
+                        // to the matching end tag. Without this, `innerHTML = '<div>..</div>'`
+                        // inside an inline script was cut into tags, so the engine executed a
+                        // truncated statement and the page looked like it rendered nothing.
+                        if !is_end_tag && Self::is_raw_text(&current_tag) {
+                            self.drain_raw_text(&current_tag, &mut tokens);
+                        }
                         self.state = Html5State::Data;
                     } else if ch == '/' {
                         self_closing = true;
@@ -184,6 +239,13 @@ impl Html5Tokenizer {
                                 data: String::new(),
                                 self_closing,
                             });
+                            // Raw-text elements hold text, not markup: the body is read verbatim
+                            // to the matching end tag. Without this, `innerHTML = '<div>..</div>'`
+                            // inside an inline script was cut into tags, so the engine executed a
+                            // truncated statement and the page looked like it rendered nothing.
+                            if !is_end_tag && Self::is_raw_text(&current_tag) {
+                                self.drain_raw_text(&current_tag, &mut tokens);
+                            }
                             self.state = Html5State::Data;
                         } else {
                             self.state = Html5State::BeforeAttributeName;
@@ -238,6 +300,13 @@ impl Html5Tokenizer {
                                 data: String::new(),
                                 self_closing,
                             });
+                            // Raw-text elements hold text, not markup: the body is read verbatim
+                            // to the matching end tag. Without this, `innerHTML = '<div>..</div>'`
+                            // inside an inline script was cut into tags, so the engine executed a
+                            // truncated statement and the page looked like it rendered nothing.
+                            if !is_end_tag && Self::is_raw_text(&current_tag) {
+                                self.drain_raw_text(&current_tag, &mut tokens);
+                            }
                             self.state = Html5State::Data;
                         } else {
                             self.state = Html5State::BeforeAttributeName;
@@ -259,6 +328,13 @@ impl Html5Tokenizer {
                             data: String::new(),
                             self_closing,
                         });
+                        // Raw-text elements hold text, not markup: the body is read verbatim
+                        // to the matching end tag. Without this, `innerHTML = '<div>..</div>'`
+                        // inside an inline script was cut into tags, so the engine executed a
+                        // truncated statement and the page looked like it rendered nothing.
+                        if !is_end_tag && Self::is_raw_text(&current_tag) {
+                            self.drain_raw_text(&current_tag, &mut tokens);
+                        }
                         self.state = Html5State::Data;
                     } else {
                         self.state = Html5State::BeforeAttributeName;
@@ -273,6 +349,13 @@ impl Html5Tokenizer {
                             data: String::new(),
                             self_closing: true,
                         });
+                        // Raw-text elements hold text, not markup: the body is read verbatim
+                        // to the matching end tag. Without this, `innerHTML = '<div>..</div>'`
+                        // inside an inline script was cut into tags, so the engine executed a
+                        // truncated statement and the page looked like it rendered nothing.
+                        if !is_end_tag && Self::is_raw_text(&current_tag) {
+                            self.drain_raw_text(&current_tag, &mut tokens);
+                        }
                         self.state = Html5State::Data;
                     }
                 }
