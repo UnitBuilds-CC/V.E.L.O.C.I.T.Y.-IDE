@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 
+use crate::engine::profile::DeviceProfile;
 use crate::errors::BrowserError;
 use crate::net::inflate;
 use crate::net::tls::{NativeTlsStream, ProxyResolver};
@@ -45,6 +46,8 @@ pub struct HttpClient {
     pub cookie_store: CookieStore,
     /// Connection router: direct by default, or through an HTTP/SOCKS5 proxy.
     pub proxy: ProxyResolver,
+    /// Identity the request line carries. Defaults to the honest native profile.
+    pub profile: DeviceProfile,
 }
 
 impl Default for HttpClient {
@@ -59,12 +62,21 @@ impl HttpClient {
             cookie_jar: HashMap::new(),
             cookie_store: CookieStore::new(),
             proxy: ProxyResolver::direct(),
+            profile: DeviceProfile::velocity_native(),
         }
     }
 
     /// Route all connections through `resolver` (HTTP CONNECT or SOCKS5).
     pub fn with_proxy(mut self, resolver: ProxyResolver) -> Self {
         self.proxy = resolver;
+        self
+    }
+
+    /// Send requests as `profile`. Previously `DeviceProfile` existed with Chrome, Firefox and
+    /// Safari identities and nothing on the network path ever read it, so every request went out
+    /// as a hardcoded `VelocityAgent/1.0` with four headers regardless of what was configured.
+    pub fn with_profile(mut self, profile: DeviceProfile) -> Self {
+        self.profile = profile;
         self
     }
 
@@ -90,8 +102,12 @@ impl HttpClient {
     /// Build the raw HTTP/1.1 GET request line + headers for `host`/`path`.
     fn build_request(&self, scheme: &str, host: &str, path: &str) -> String {
         let mut req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: VelocityAgent/1.0\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n",
-            path, host
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: {}\r\nAccept-Language: {}\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n",
+            path,
+            host,
+            self.profile.user_agent,
+            self.accept_header(),
+            self.accept_language_header(),
         );
         let cookie_header = self.build_cookie_header(scheme, host, path);
         if !cookie_header.is_empty() {
@@ -99,6 +115,28 @@ impl HttpClient {
         }
         req.push_str("\r\n");
         req
+    }
+
+    /// A document request that does not say what it accepts is not a browser request.
+    fn accept_header(&self) -> String {
+        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".to_string()
+    }
+
+    /// `en-US, en` from the profile's language list, with descending q values.
+    fn accept_language_header(&self) -> String {
+        if self.profile.languages.is_empty() {
+            return "en".to_string();
+        }
+        self.profile
+            .languages
+            .iter()
+            .enumerate()
+            .map(|(i, lang)| match i {
+                0 => lang.clone(),
+                n => format!("{};q={:.1}", lang, (1.0 - 0.1 * n as f32).max(0.1)),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// Build the Cookie header value from both the legacy jar and the full cookie store.
@@ -168,8 +206,14 @@ impl HttpClient {
         content_type: &str,
     ) -> String {
         let mut req = format!(
-            "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: VelocityAgent/1.0\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n",
-            path, host, content_type, body.len()
+            "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccept: {}\r\nAccept-Language: {}\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n",
+            path,
+            host,
+            self.profile.user_agent,
+            content_type,
+            body.len(),
+            self.accept_header(),
+            self.accept_language_header(),
         );
         let cookie_header = self.build_cookie_header(scheme, host, path);
         if !cookie_header.is_empty() {
@@ -507,6 +551,33 @@ mod tests {
         // "Wiki" + "pedia" in two chunks, then a zero terminator.
         let data = b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n";
         assert_eq!(dechunk(data).unwrap(), b"Wikipedia");
+    }
+
+    #[test]
+    fn request_headers_come_from_the_profile() {
+        // DeviceProfile used to be dead code: every request went out as a hardcoded
+        // VelocityAgent/1.0 with four headers no matter what was configured on the session.
+        let native = HttpClient::new();
+        let req = native.build_request("https", "example.com", "/");
+        assert!(req.contains("User-Agent: VelocityEngine/1.0"));
+        assert!(req.contains("Accept: text/html,application/xhtml+xml"));
+        assert!(req.contains("Accept-Language: en-US, en;q=0.9"));
+        assert!(!req.contains("VelocityAgent"));
+
+        let chrome = HttpClient::new().with_profile(DeviceProfile::chrome_windows());
+        let req = chrome.build_request("https", "example.com", "/");
+        assert!(req.contains("Chrome/125.0.0.0"));
+        assert!(req.contains("Accept-Encoding: gzip, deflate"));
+        assert!(
+            req.ends_with("\r\n\r\n"),
+            "request must terminate the header block"
+        );
+
+        // POST carries the same identity, since that is the one that submits a form.
+        let post = chrome.build_post_request("https", "example.com", "/apply", "x=1", "text/plain");
+        assert!(post.contains("Chrome/125.0.0.0"));
+        assert!(post.contains("Content-Length: 3"));
+        assert!(post.contains("Content-Type: text/plain"));
     }
 
     #[test]
