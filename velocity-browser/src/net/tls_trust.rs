@@ -22,6 +22,9 @@ use std::time::Duration;
 /// found for TLS server authentication, or `Err` with a diagnostic reason. This
 /// checks the *chain* only; hostname matching and the `CertificateVerify`
 /// signature are handled by the caller (`x509` / `tls_sigverify`).
+// ring provider deprecated by rustls 0.23+ for lacking PQ support; we use ring
+// deliberately to avoid aws-lc-rs NASM/MSVC toolchain requirement.
+#[allow(deprecated)]
 pub fn verify_chain_to_root(chain_der: &[Vec<u8>], now_unix: i64) -> Result<(), String> {
     if chain_der.is_empty() {
         return Err("empty certificate chain".to_string());
@@ -41,6 +44,7 @@ pub fn verify_chain_to_root(chain_der: &[Vec<u8>], now_unix: i64) -> Result<(), 
 
     // Reuse the ring signature algorithms already locked by rustls's provider,
     // so we do not pull in a second crypto backend.
+    #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
     let algs = provider.signature_verification_algorithms.all;
 

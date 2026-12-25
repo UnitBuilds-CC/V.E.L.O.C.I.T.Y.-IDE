@@ -268,12 +268,17 @@ pub enum TlsState {
 }
 
 /// Process-wide client config (root store + ring provider), built once.
+// Ring chosen over aws-lc-rs deliberately: avoids NASM/MSVC toolchain requirement
+// in CI. rustls 0.23+ marks `default_provider()` deprecated for lacking PQ support;
+// we accept that tradeoff on purpose here.
+#[allow(deprecated)]
 fn client_config() -> Arc<ClientConfig> {
     static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
             let mut roots = RootCertStore::empty();
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            #[allow(deprecated)]
             let config = ClientConfig::builder_with_provider(Arc::new(
                 rustls::crypto::ring::default_provider(),
             ))

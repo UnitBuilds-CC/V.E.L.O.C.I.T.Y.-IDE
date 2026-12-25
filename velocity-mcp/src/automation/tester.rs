@@ -9,35 +9,70 @@ pub struct TestReport {
     pub summary: String,
 }
 
-pub fn run_tests_on_demand(workspace_root: &PathBuf, package: Option<&str>) -> TestReport {
-    let mut cmd = Command::new("cargo");
-    cmd.arg("test").current_dir(workspace_root);
-    if let Some(pkg) = package {
-        cmd.arg("-p").arg(pkg);
+
+/// Helper: build + execute a hidden cargo test command (no visible window on Windows).
+fn spawn_hidden_test_cmd(root: &PathBuf, pkg: Option<&str>) -> std::process::Output {
+    match pkg {
+        #[cfg(target_os = "windows")]
+        Some(p) => {
+            use std::os::windows::process::CommandExt;
+            Command::new("cargo")
+                .creation_flags(0x08000000 /* CREATE_NO_WINDOW */)
+                .arg("test").arg("-p").arg(p)
+                .current_dir(root)
+                .output()
+                .ok().unwrap_or_else(default_failed_output)
+        },
+        #[cfg(not(target_os = "windows"))]
+        Some(p) => {
+            Command::new("cargo")
+                .arg("test").arg("-p").arg(p)
+                .current_dir(root)
+                .output()
+                .ok().unwrap_or_else(default_failed_output)
+        },
+        #[cfg(target_os = "windows")]
+        None => {
+            use std::os::windows::process::CommandExt;
+            Command::new("cargo")
+                .creation_flags(0x08000000 /* CREATE_NO_WINDOW */)
+                .arg("test")
+                .current_dir(root)
+                .output()
+                .ok().unwrap_or_else(default_failed_output)
+        },
+        #[cfg(not(target_os = "windows"))]
+        None => {
+            Command::new("cargo")
+                .arg("test")
+                .current_dir(root)
+                .output()
+                .ok().unwrap_or_else(default_failed_output)
+        },
     }
+}
+fn default_failed_output() -> std::process::Output {
+    std::process::Output {
+        stdout: vec![],
+        stderr: b"cargo not found".to_vec(),
+        status: std::process::Command::new("false")
+            .status().expect("failed"),
+    }
+}
 
-    let output = match cmd.output() {
-        Ok(o) => o,
-        Err(e) => {
-            return TestReport {
-                success: false,
-                stdout: String::new(),
-                stderr: e.to_string(),
-                summary: format!("cargo test failed to run: {}", e),
-            };
-        }
-    };
+pub fn run_tests_on_demand(workspace_root: &PathBuf, package: Option<&str>) -> TestReport {
+    let out = spawn_hidden_test_cmd(workspace_root, package);
 
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    let summary = if output.status.success() {
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let summary = if out.status.success() {
         "cargo test passed".into()
     } else {
-        format!("cargo test failed ({}", output.status)
+        format!("cargo test failed ({})", out.status)
     };
 
     TestReport {
-        success: output.status.success(),
+        success: out.status.success(),
         stdout,
         stderr,
         summary,
@@ -81,13 +116,18 @@ pub fn run_jit_tests_in_sandbox(
 
     // Compile and run via cargo test in the workspace, targeting the specific file
     let mut cmd = Command::new("cargo");
-    cmd.arg("test")
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000 /* CREATE_NO_WINDOW */);
+    }
+    let out = match cmd
+        .arg("test")
         .current_dir(workspace_root)
         .arg("--")
         .arg("--test-threads=1")
-        .env("RUST_BACKTRACE", "1");
-
-    let output = match cmd.output() {
+        .env("RUST_BACKTRACE", "1")
+        .output() {
         Ok(o) => o,
         Err(e) => {
             return Ok(TestReport {
@@ -99,14 +139,14 @@ pub fn run_jit_tests_in_sandbox(
         }
     };
 
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
 
     // Count passed/failed from output
     let passed = stdout.matches(" test result: ok").count() + stdout.matches("... ok").count();
     let failed = stdout.matches("... FAILED").count();
 
-    let success = output.status.success();
+    let success = out.status.success();
     let summary = if success {
         format!(
             "JIT sandbox: {} tests passed, {} failed (from {} discovered in {:?})",

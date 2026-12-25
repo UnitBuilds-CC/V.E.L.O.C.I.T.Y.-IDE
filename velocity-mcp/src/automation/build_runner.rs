@@ -139,13 +139,20 @@ pub fn run_cargo_check(workspace_root: &std::path::Path) -> BuildDiagnostics {
         }
     };
 
-    let output = match Command::new("cargo")
-        .arg("check")
-        .arg("--workspace")
-        .current_dir(&cargo_dir)
-        .env("RUSTFLAGS", "--allow=warnings")
-        .output()
-    {
+    let cmd_res = {
+        let mut cmd = Command::new("cargo");
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000 /* CREATE_NO_WINDOW */);
+        }
+        cmd.arg("check")
+            .arg("--workspace")
+            .current_dir(&cargo_dir)
+            .env("RUSTFLAGS", "--allow=warnings")
+            .output()
+    };
+    let output = match cmd_res {
         Ok(o) => o,
         Err(e) => {
             diag.success = false;
