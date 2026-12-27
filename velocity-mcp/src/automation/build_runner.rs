@@ -137,6 +137,62 @@ fn sanitize_mod_ident(path: &std::path::Path) -> String {
     }
 }
 
+/// Offload an integration compile gate to a shared Velocity Drone HTTP endpoint.
+/// Falls back cleanly to a structured error report on transport or JSON failure.
+pub fn dispatch_remote_integration_gate(
+    endpoint: &str,
+    output_root: &std::path::Path,
+    module_files: &[PathBuf],
+) -> IntegrationGateReport {
+    let start = std::time::Instant::now();
+    let trimmed = endpoint.trim_end_matches('/');
+    let url = format!("{trimmed}/v1/build/integration_gate");
+    let modules_checked: Vec<String> = module_files
+        .iter()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .collect();
+    let target = BuildExecutionTarget::RemoteDrone {
+        endpoint: trimmed.to_string(),
+    };
+    let payload = serde_json::json!({
+        "output_root": output_root.to_string_lossy().replace('\\', "/"),
+        "modules": modules_checked,
+    });
+    let resp = ureq::post(&url)
+        .timeout(Duration::from_secs(60))
+        .send_json(payload);
+    let duration_ms = start.elapsed().as_millis() as u64;
+    match resp {
+        Ok(r) => match r.into_json::<IntegrationGateReport>() {
+            Ok(mut report) => {
+                report.target = target;
+                if report.duration_ms == 0 {
+                    report.duration_ms = duration_ms;
+                }
+                report
+            }
+            Err(e) => IntegrationGateReport {
+                success: false,
+                target,
+                modules_checked,
+                errors: vec![format!("remote drone invalid JSON from {url}: {e}")],
+                warnings: Vec::new(),
+                duration_ms,
+                summary: format!("remote integration gate JSON error: {e}"),
+            },
+        },
+        Err(e) => IntegrationGateReport {
+            success: false,
+            target,
+            modules_checked,
+            errors: vec![format!("remote drone request failed ({url}): {e}")],
+            warnings: Vec::new(),
+            duration_ms,
+            summary: format!("remote integration gate unreachable: {e}"),
+        },
+    }
+}
+
 /// Run a workspace- or crate-level integration compile gate over all generated
 /// modules so cross-module type and signature drift is caught before completion.
 pub fn run_workspace_integration_gate(
@@ -145,6 +201,9 @@ pub fn run_workspace_integration_gate(
 ) -> IntegrationGateReport {
     let start = std::time::Instant::now();
     let target = resolve_build_target();
+    if let BuildExecutionTarget::RemoteDrone { ref endpoint } = target {
+        return dispatch_remote_integration_gate(endpoint, output_root, module_files);
+    }
     let modules_checked: Vec<String> = module_files
         .iter()
         .map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -950,5 +1009,23 @@ mod tests {
             "expected cross-module type mismatch failure"
         );
         assert!(!report.errors.is_empty());
+    }
+
+    #[test]
+    fn dispatch_remote_integration_gate_reports_unreachable_cleanly() {
+        let report = dispatch_remote_integration_gate(
+            "http://127.0.0.1:1/",
+            std::path::Path::new("."),
+            &[PathBuf::from("src/lib.rs")],
+        );
+        assert!(!report.success);
+        assert_eq!(
+            report.target,
+            BuildExecutionTarget::RemoteDrone {
+                endpoint: "http://127.0.0.1:1".to_string()
+            }
+        );
+        assert!(!report.errors.is_empty());
+        assert!(report.summary.contains("unreachable"));
     }
 }

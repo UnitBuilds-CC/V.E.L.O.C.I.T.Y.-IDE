@@ -39,7 +39,9 @@
 //! no `block_on`, no `Runtime` and no `Handle::current` anywhere in it, so
 //! there is no async runtime context for a worker thread to be missing.
 
+use crate::automation::build_runner::{run_workspace_integration_gate, IntegrationGateReport};
 use crate::automation::sectors::{SectorPlan, SectorUnit, DEFAULT_PARALLELISM};
+use crate::automation::swarm_scheduler::{BreakerAction, RejectionCircuitBreaker};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -2415,6 +2417,45 @@ fn run_sector(
     (state, notes)
 }
 
+fn collect_rust_files_bounded(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > max_depth {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == "target" || name_str == ".git" || name_str == ".velocity" {
+            continue;
+        }
+        if path.is_dir() {
+            collect_rust_files_bounded(&path, depth + 1, max_depth, out);
+        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// Run a workspace- or crate-level Rust integration compile gate against a
+/// mission output directory after a wave lands. Returns `None` when the output
+/// directory contains neither a `Cargo.toml` nor any `.rs` files.
+pub fn check_wave_rust_integration(output_root: &Path) -> Option<IntegrationGateReport> {
+    if !output_root.is_dir() {
+        return None;
+    }
+    let has_manifest = output_root.join("Cargo.toml").is_file();
+    let mut rs_files = Vec::new();
+    collect_rust_files_bounded(output_root, 0, 3, &mut rs_files);
+    rs_files.sort();
+    if !has_manifest && rs_files.is_empty() {
+        return None;
+    }
+    Some(run_workspace_integration_gate(output_root, &rs_files))
+}
+
 /// Run one wave: every pending sector in it, `parallelism` at a time.
 ///
 /// Workers pull from a shared queue rather than being handed a fixed slice, so a
@@ -2443,6 +2484,7 @@ fn run_wave(
     let failed = AtomicUsize::new(0);
     let interrupted = AtomicUsize::new(0);
     let notes: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let wave_breaker = Mutex::new(RejectionCircuitBreaker::new(3));
     let workers = parallelism.max(1);
 
     std::thread::scope(|scope| {
@@ -2483,13 +2525,31 @@ fn run_wave(
                             SectorOutcome::Done => {
                                 p.mark_done(&id);
                                 done.fetch_add(1, Ordering::SeqCst);
+                                wave_breaker
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .record_landed("wave");
                             }
                             SectorOutcome::Failed => {
-                                p.mark_failed(
-                                    &id,
-                                    sector_notes.last().cloned().unwrap_or_default(),
-                                );
+                                let err_msg = sector_notes.last().cloned().unwrap_or_default();
+                                p.mark_failed(&id, err_msg.clone());
                                 failed.fetch_add(1, Ordering::SeqCst);
+                                let action = wave_breaker
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .record_rejected("wave", &err_msg);
+                                if let BreakerAction::TripAndReplan {
+                                    consecutive_rejections,
+                                    ..
+                                } = action
+                                {
+                                    shared.halt(format!(
+                                        "wave circuit breaker tripped after {consecutive_rejections} consecutive sector failures"
+                                    ));
+                                    notes.lock().unwrap_or_else(|e| e.into_inner()).push(format!(
+                                        "[wave-breaker] halted after {consecutive_rejections} consecutive sector failures"
+                                    ));
+                                }
                             }
                             // Deliberately not `mark_failed`: the sector is
                             // unfinished, not broken, and burning a retry here
@@ -2515,6 +2575,18 @@ fn run_wave(
             });
         }
     });
+
+    if !shared.dry_run.load(Ordering::SeqCst)
+        && done.load(Ordering::SeqCst) > 0
+        && manifest.target_language.eq_ignore_ascii_case("rust")
+    {
+        if let Some(report) = check_wave_rust_integration(&root.join(output_rel)) {
+            notes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(format!("[integration-gate] {}", report.summary));
+        }
+    }
 
     // Bound before the tuple: a `MutexGuard` created in the tail expression
     // would be dropped at the end of the statement, and the borrow checker
@@ -5909,5 +5981,39 @@ mod tests {
         let back: MissionReport = serde_json::from_value(v).unwrap();
         assert_eq!(back, report);
         assert_eq!(back.status, MissionStatus::Paused.as_str());
+    }
+
+    #[test]
+    fn check_wave_rust_integration_reports_pass_and_fail_on_output_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Empty output directory -> None (nothing to check).
+        assert!(check_wave_rust_integration(tmp.path()).is_none());
+
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("types.rs"), "pub struct PortId(pub u32);\n").unwrap();
+        std::fs::write(
+            src.join("service.rs"),
+            "use crate::types::PortId;\npub fn id(v: u32) -> PortId { PortId(v) }\n",
+        )
+        .unwrap();
+
+        let ok_report = check_wave_rust_integration(tmp.path()).expect("should check .rs files");
+        assert!(
+            ok_report.success,
+            "expected pass, got errors: {:?}",
+            ok_report.errors
+        );
+        assert_eq!(ok_report.modules_checked.len(), 2);
+
+        // Introduce cross-module mismatch -> must report failure.
+        std::fs::write(
+            src.join("service.rs"),
+            "use crate::types::PortId;\npub fn id() -> PortId { PortId(\"bad\") }\n",
+        )
+        .unwrap();
+        let bad_report = check_wave_rust_integration(tmp.path()).expect("should check .rs files");
+        assert!(!bad_report.success);
+        assert!(!bad_report.errors.is_empty());
     }
 }

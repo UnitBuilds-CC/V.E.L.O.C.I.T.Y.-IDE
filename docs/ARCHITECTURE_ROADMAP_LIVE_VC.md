@@ -34,8 +34,9 @@ This roadmap tracks the **5 systematic architectural flaws** surfaced by the aud
 - **Flaw observed:** The Live-VC coordinator held `13.41 MB` peak WS, while local `rustc` child processes spike memory separately — unsuitable for running 1,000 tiny K8s agent pods with local compilers.
 - **Implemented:**
   - `BuildExecutionTarget` (`Local` | `RemoteDrone { endpoint }`) + `resolve_build_target()` reading `VELOCITY_REMOTE_BUILD_URL` (`velocity-mcp/src/automation/build_runner.rs`).
+  - `dispatch_remote_integration_gate()` dispatches `POST {endpoint}/v1/build/integration_gate` when `VELOCITY_REMOTE_BUILD_URL` is configured, returning structured `IntegrationGateReport` errors on transport/JSON failure.
   - `ProcessTreeMemory` + `sample_current_process_memory()` cross-platform memory sampler (live `GetProcessMemoryInfo` on Windows).
-- **Next step:** Dispatch `cargo check` / `rustc --test` to a shared `Velocity Drone` remote build pool with `sccache` and expose full Job Object / cgroup tree RSS in telemetry.
+- **Next step:** Expose full Job Object / cgroup tree RSS in telemetry and implement the server-side handler in `velocity-drone` with `sccache`.
 
 ## 6. Static Lane Barriers (`3.0×` Straggler Tail) → Work-Stealing Swarm Scheduler
 - **Flaw observed:** In the live run, `agent-6` finished in **`90.4 s`** (`12` calls) while `agent-7` took **`275.7 s`** (`26` calls) — a **`185.3 s` (`3.0×`)** straggler tail where finished worker slots sat idle waiting on static barriers.
@@ -44,7 +45,7 @@ This roadmap tracks the **5 systematic architectural flaws** surfaced by the aud
 
 ## 7. Runaway Retry Loops → Per-Lane Consecutive-Rejection Circuit Breaker
 - **Flaw observed:** `agent-7` suffered **`8` consecutive rejected turns** in a row (`26` total calls), `agent-5` and `agent-9` hit **`3`** each (`22`–`23` calls), and `agent-1`/`agent-3` hit `2` in a row with no lane-level circuit breaker.
-- **Implemented:** `RejectionCircuitBreaker`, `BreakerAction` (`RetryWithEscalation` | `TripAndReplan`), and `LaneState` (`velocity-mcp/src/automation/swarm_scheduler.rs`): trips at `DEFAULT_REJECTION_THRESHOLD = 2` consecutive rejections, pauses the lane for escalation/re-planning, and resets on `record_landed` or `reset_lane`.
+- **Implemented:** `RejectionCircuitBreaker`, `BreakerAction` (`RetryWithEscalation` | `TripAndReplan`), and `LaneState` (`velocity-mcp/src/automation/swarm_scheduler.rs`): trips at `DEFAULT_REJECTION_THRESHOLD = 2` consecutive rejections, pauses the lane for escalation/re-planning, and resets on `record_landed` or `reset_lane`. Now wired into `mission_runner::run_wave` (3 consecutive sector failures halt the wave cleanly via `shared.halt(...)` instead of burning remaining budget).
 - **Next step:** Trigger automated planner re-decomposition when `BreakerAction::TripAndReplan` fires.
 
 ## 8. Blocking Mediation Idle Stalls (`9.7 s`–`14.8 s`) → Non-Blocking Speculative Continuation
@@ -59,8 +60,8 @@ This roadmap tracks the **5 systematic architectural flaws** surfaced by the aud
 
 ## 10. Isolated Per-File Compiles Only → Workspace-Level Integration Compile Gate
 - **Flaw observed:** Aside from the 2 mediated pairs, each agent only compiled its own `.rs` module standalone, leaving cross-module type and API drift undetected until after lanes reported green.
-- **Implemented:** `IntegrationGateReport` and `run_workspace_integration_gate` (`velocity-mcp/src/automation/build_runner.rs`): runs `cargo check --workspace` when a `Cargo.toml` exists at `output_root`, or compiles a synthetic RAII-cleaned `lib.rs` linking all generated `.rs` modules together via `rustc --crate-type lib --edition 2021` (with `CREATE_NO_WINDOW` on Windows and path normalization).
-- **Next step:** Invoke `run_workspace_integration_gate` on a periodic wave cadence and as a mandatory pre-completion gate in `mission_runner`.
+- **Implemented:** `IntegrationGateReport` and `run_workspace_integration_gate` (`velocity-mcp/src/automation/build_runner.rs`): runs `cargo check --workspace` when a `Cargo.toml` exists at `output_root`, or compiles a synthetic RAII-cleaned `lib.rs` linking all generated `.rs` modules together via `rustc --crate-type lib --edition 2021` (with `CREATE_NO_WINDOW` on Windows and path normalization). Now invoked post-wave for Rust missions via `mission_runner::check_wave_rust_integration`.
+- **Next step:** Add periodic mid-wave gating for ultra-large waves (100+ sectors).
 
 ## 11. Telemetry & Audit Schema Gaps → Per-Attempt Immutable Ledger & Strictly Derived Summaries
 - **Flaw observed:** `tool_call_log` recorded 1 row per turn (`101` rows) rather than all `166` individual attempts (hiding the `65` retry attempts), omitted token counts/USD spend, and emitted a hardcoded `rustc --test PASS` label even when `agent-1`/`agent-3`'s final unit-test turn was `rejected`.
