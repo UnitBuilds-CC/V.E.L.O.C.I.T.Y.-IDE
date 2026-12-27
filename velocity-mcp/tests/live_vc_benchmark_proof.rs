@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,6 +26,15 @@ use velocity_ide::site_map::{SiteMap, VcTriple};
 use velocity_mcp::agent::conflict_resolution::{
     ConflictResolver, Operation, OperationKind, Resolution, ResourceType,
 };
+use velocity_mcp::agent::executor::provider_router::ProviderRouter;
+use velocity_mcp::automation::audit::{
+    AttemptAuditLedger, AttemptOutcome, AttemptRecord, AttemptTelemetrySummary,
+};
+use velocity_mcp::automation::build_runner::{
+    run_workspace_integration_gate, IntegrationGateReport,
+};
+use velocity_mcp::automation::swarm_scheduler::{BreakerAction, RejectionCircuitBreaker};
+use velocity_mcp::automation::symbol_patch::detect_truncated_output;
 use velocity_mcp::automation::{
     ChangeAttributor, ConflictKind, MediatorArena, NodeId, Principal,
 };
@@ -203,6 +212,8 @@ struct EvidenceReport {
     conflict_history_unresolved: usize,
     tool_call_count: usize,
     tool_call_log: Vec<ToolCallRecord>,
+    workspace_integration_gate: IntegrationGateReport,
+    attempt_ledger_summary: AttemptTelemetrySummary,
 }
 
 struct LiveProviderConfig {
@@ -422,7 +433,7 @@ fn call_live_llm(
         let mut errors = Vec::new();
         let try_cf = |errs: &mut Vec<String>| -> Option<(String, String, String, u128)> {
             if let (Some(acct), Some(tok)) = (&cfg.cf_account_id, &cfg.cf_api_token) {
-                let models = if (slot_hint / 2).is_multiple_of(2) {
+                let models = if slot_hint.is_multiple_of(2) {
                     [
                         "@cf/qwen/qwen2.5-coder-32b-instruct",
                         "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
@@ -461,8 +472,14 @@ fn call_live_llm(
             None
         };
 
-        // 50/50 multi-vendor live load-balancing: even slots -> Cloudflare Workers AI, odd slots -> Alibaba QwenCloud (with automatic failover)
-        if slot_hint.is_multiple_of(2) {
+        let prefer_cf = std::env::var("HB_PREFER_CLOUDFLARE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+
+        // When HB_PREFER_CLOUDFLARE=1, lean on Cloudflare Workers AI with distinct
+        // even/odd primary models (QwenCloud only as emergency fallback).
+        // Otherwise keep the original 50/50 multi-vendor live load-balancing.
+        if prefer_cf || slot_hint.is_multiple_of(2) {
             if let Some(ok) = try_cf(&mut errors) {
                 return Ok(ok);
             }
@@ -550,6 +567,9 @@ fn run_chromium_subsystem_turns(
     cfg: &LiveProviderConfig,
     tracker: &LlmTracker,
     tool_log: &Mutex<Vec<ToolCallRecord>>,
+    router: &Mutex<ProviderRouter>,
+    attempt_ledger: &Mutex<AttemptAuditLedger>,
+    next_attempt_id: &AtomicU64,
     t_global: Instant,
     slot_hint: usize,
     agent_id: &str,
@@ -568,6 +588,8 @@ fn run_chromium_subsystem_turns(
     let mut first_think = String::new();
     let mut last_prov = String::new();
     let mut last_model = String::new();
+    let mut breaker = RejectionCircuitBreaker::new(2);
+    let mut lane_slot = slot_hint;
 
     for (idx, (step_tag, step_instruction)) in turn_specs.iter().enumerate() {
         let turn_num = idx + 1;
@@ -584,7 +606,7 @@ fn run_chromium_subsystem_turns(
             )
         };
 
-        let (raw, prov, model, ms) = call_live_llm(cfg, tracker, slot_hint, sys, &prompt)
+        let (raw, prov, model, ms) = call_live_llm(cfg, tracker, lane_slot, sys, &prompt)
             .unwrap_or_else(|e| panic!("{agent_id} turn {turn_num} live LLM failed: {e}"));
         total_ms += ms;
         total_calls += 1;
@@ -594,31 +616,47 @@ fn run_chromium_subsystem_turns(
         }
 
         // Compiler gate: a turn only lands if the candidate compiles (final turn: and executes >=1 unit test).
-        // Up to 2 live self-correction calls are allowed; otherwise the turn is REJECTED and the last verified base is retained.
+        // Up to 2 live self-correction calls are allowed with cross-model escalation + truncation hints;
+        // otherwise the turn is REJECTED and the last verified base is retained.
+        let mut cur_raw = raw;
         let mut cur_code = candidate;
         let mut cur_prov = prov.clone();
         let mut cur_model = model.clone();
+        let mut cur_ms = ms;
         let mut turn_ms = ms;
         let mut last_err = String::new();
         let mut landed: Option<(String, bool)> = None;
         for fix_round in 0..=2 {
             if fix_round > 0 {
+                if let Ok(mut r) = router.lock() {
+                    r.record_compile_outcome(&cur_model, false);
+                }
+                let trunc_hint = if detect_truncated_output(&cur_raw, None) {
+                    " Note: your previous output was truncated (unbalanced braces or unclosed fence); keep the file concise and complete."
+                } else {
+                    ""
+                };
                 let extra = if is_final {
                     " It MUST contain a `#[cfg(test)] mod tests` block with at least 2 passing `#[test]` functions."
                 } else {
                     ""
                 };
                 let fix_prompt = format!(
-                    "Your Turn {turn_num} code for `{rel_str}` failed the compiler gate:\n{last_err}\nFix the error and return the complete valid Rust 2021 file inside ```rust ... ```.{extra}"
+                    "Your Turn {turn_num} code for `{rel_str}` failed the compiler gate:\n{last_err}\nFix the error and return the complete valid Rust 2021 file inside ```rust ... ```.{trunc_hint}{extra}"
                 );
-                let (rawf, pf, mf, msf) = call_live_llm(cfg, tracker, slot_hint, sys, &fix_prompt)
-                    .unwrap_or_else(|e| panic!("{agent_id} turn {turn_num} fix LLM failed: {e}"));
+                let escalated_slot = lane_slot ^ 1;
+                let (rawf, pf, mf, msf) =
+                    call_live_llm(cfg, tracker, escalated_slot, sys, &fix_prompt).unwrap_or_else(
+                        |e| panic!("{agent_id} turn {turn_num} fix LLM failed: {e}"),
+                    );
                 total_ms += msf;
                 turn_ms += msf;
                 total_calls += 1;
+                cur_ms = msf;
                 cur_prov = pf;
                 cur_model = mf;
-                let (_tf, cf) = extract_thinking_and_rust(&rawf);
+                cur_raw = rawf;
+                let (_tf, cf) = extract_thinking_and_rust(&cur_raw);
                 cur_code = cf;
             }
             fs::write(abs_rs, &cur_code).expect("write turn candidate");
@@ -630,18 +668,60 @@ fn run_chromium_subsystem_turns(
                 let _ = fs::remove_file(abs_rlib);
                 r
             };
+            let attempt_id = next_attempt_id.fetch_add(1, Ordering::Relaxed) + 1;
             match res {
                 Ok(lbl) => {
+                    if let Ok(mut ledger) = attempt_ledger.lock() {
+                        ledger.record(AttemptRecord {
+                            attempt_id,
+                            agent_id: agent_id.to_string(),
+                            lane_id: format!("lane-{slot_hint}"),
+                            turn_index: idx as u32,
+                            retry_index: fix_round as u32,
+                            provider: cur_prov.clone(),
+                            model: cur_model.clone(),
+                            latency_ms: cur_ms as u64,
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            cost_usd: 0.0,
+                            outcome: AttemptOutcome::Landed,
+                            diagnostic: None,
+                        });
+                    }
                     landed = Some((lbl, fix_round > 0));
                     break;
                 }
-                Err(e) => last_err = e,
+                Err(e) => {
+                    let diag_excerpt: String = e.chars().take(240).collect();
+                    if let Ok(mut ledger) = attempt_ledger.lock() {
+                        ledger.record(AttemptRecord {
+                            attempt_id,
+                            agent_id: agent_id.to_string(),
+                            lane_id: format!("lane-{slot_hint}"),
+                            turn_index: idx as u32,
+                            retry_index: fix_round as u32,
+                            provider: cur_prov.clone(),
+                            model: cur_model.clone(),
+                            latency_ms: cur_ms as u64,
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            cost_usd: 0.0,
+                            outcome: AttemptOutcome::CompileRejected,
+                            diagnostic: Some(diag_excerpt),
+                        });
+                    }
+                    last_err = e;
+                }
             }
         }
         last_prov = cur_prov.clone();
         last_model = cur_model.clone();
         match landed {
             Some((lbl, fixed)) => {
+                breaker.record_landed(agent_id);
+                if let Ok(mut r) = router.lock() {
+                    r.record_compile_outcome(&cur_model, true);
+                }
                 verified_code = cur_code;
                 push_tool_call(
                     tool_log,
@@ -674,6 +754,26 @@ fn run_chromium_subsystem_turns(
                         "{cur_prov}/{cur_model} ({turn_ms}ms, REJECTED by compiler gate after 2 self-fix attempts; last verified base retained)"
                     ),
                 );
+                if let BreakerAction::TripAndReplan {
+                    consecutive_rejections,
+                    ..
+                } = breaker.record_rejected(agent_id, &last_err)
+                {
+                    let old_slot = lane_slot;
+                    lane_slot ^= 1;
+                    breaker.reset_lane(agent_id);
+                    push_tool_call(
+                        tool_log,
+                        t_global,
+                        agent_id,
+                        "breaker.escalate_model",
+                        rel_str,
+                        "escalated",
+                        format!(
+                            "tripped after {consecutive_rejections} consecutive rejections; switched slot {old_slot} -> {lane_slot}"
+                        ),
+                    );
+                }
             }
         }
     }
@@ -923,6 +1023,17 @@ fn live_vc_ten_agent_concurrent_proof() {
     ));
     let resolver = Arc::new(Mutex::new(ConflictResolver::new()));
     let tool_log: Arc<Mutex<Vec<ToolCallRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let provider_router = Arc::new(Mutex::new({
+        let mut r = ProviderRouter::new();
+        r.register_provider("@cf/qwen/qwen2.5-coder-32b-instruct", 0.0, 0.0, 32_768);
+        r.register_provider("@cf/meta/llama-3.3-70b-instruct-fp8-fast", 0.0, 0.0, 32_768);
+        r.register_provider("@cf/meta/llama-3.1-8b-instruct", 0.0, 0.0, 128_000);
+        r.register_provider("qwen3.8-flash", 0.0, 0.0, 128_000);
+        r
+    }));
+    let attempt_ledger: Arc<Mutex<AttemptAuditLedger>> =
+        Arc::new(Mutex::new(AttemptAuditLedger::new()));
+    let next_attempt_id = Arc::new(AtomicU64::new(0));
     let oplog_lock = Arc::new(Mutex::new(()));
     let t_global = Instant::now();
 
@@ -1142,6 +1253,9 @@ fn live_vc_ten_agent_concurrent_proof() {
         let arena = arena.clone();
         let sm = sm.clone();
         let tool_log = tool_log.clone();
+        let provider_router = provider_router.clone();
+        let attempt_ledger = attempt_ledger.clone();
+        let next_attempt_id = next_attempt_id.clone();
         let oplog_lock = oplog_lock.clone();
         let barrier = barrier.clone();
         let in_flight = in_flight.clone();
@@ -1191,6 +1305,9 @@ fn live_vc_ten_agent_concurrent_proof() {
                     &cfg,
                     &tracker,
                     &tool_log,
+                    &provider_router,
+                    &attempt_ledger,
+                    &next_attempt_id,
                     t_global,
                     id as usize,
                     &agent_id,
@@ -1256,6 +1373,9 @@ fn live_vc_ten_agent_concurrent_proof() {
         let arena = arena.clone();
         let sm = sm.clone();
         let tool_log = tool_log.clone();
+        let provider_router = provider_router.clone();
+        let attempt_ledger = attempt_ledger.clone();
+        let next_attempt_id = next_attempt_id.clone();
         let oplog_lock = oplog_lock.clone();
         let barrier = barrier.clone();
         let c1_lock_held = c1_lock_held.clone();
@@ -1343,6 +1463,9 @@ fn live_vc_ten_agent_concurrent_proof() {
                 &cfg,
                 &tracker,
                 &tool_log,
+                &provider_router,
+                &attempt_ledger,
+                &next_attempt_id,
                 t_global,
                 0,
                 "agent-0",
@@ -1403,6 +1526,9 @@ fn live_vc_ten_agent_concurrent_proof() {
         let sm = sm.clone();
         let resolver = resolver.clone();
         let tool_log = tool_log.clone();
+        let provider_router = provider_router.clone();
+        let attempt_ledger = attempt_ledger.clone();
+        let next_attempt_id = next_attempt_id.clone();
         let oplog_lock = oplog_lock.clone();
         let barrier = barrier.clone();
         let c1_lock_held = c1_lock_held.clone();
@@ -1552,6 +1678,9 @@ fn live_vc_ten_agent_concurrent_proof() {
                 &cfg,
                 &tracker,
                 &tool_log,
+                &provider_router,
+                &attempt_ledger,
+                &next_attempt_id,
                 t_global,
                 1,
                 "agent-1",
@@ -1638,6 +1767,9 @@ fn live_vc_ten_agent_concurrent_proof() {
         let arena = arena.clone();
         let sm = sm.clone();
         let tool_log = tool_log.clone();
+        let provider_router = provider_router.clone();
+        let attempt_ledger = attempt_ledger.clone();
+        let next_attempt_id = next_attempt_id.clone();
         let oplog_lock = oplog_lock.clone();
         let barrier = barrier.clone();
         let c2_lock_held = c2_lock_held.clone();
@@ -1754,6 +1886,9 @@ fn live_vc_ten_agent_concurrent_proof() {
                 &cfg,
                 &tracker,
                 &tool_log,
+                &provider_router,
+                &attempt_ledger,
+                &next_attempt_id,
                 t_global,
                 2,
                 "agent-2",
@@ -1814,6 +1949,9 @@ fn live_vc_ten_agent_concurrent_proof() {
         let sm = sm.clone();
         let resolver = resolver.clone();
         let tool_log = tool_log.clone();
+        let provider_router = provider_router.clone();
+        let attempt_ledger = attempt_ledger.clone();
+        let next_attempt_id = next_attempt_id.clone();
         let oplog_lock = oplog_lock.clone();
         let barrier = barrier.clone();
         let c2_lock_held = c2_lock_held.clone();
@@ -1988,6 +2126,9 @@ fn live_vc_ten_agent_concurrent_proof() {
                 &cfg,
                 &tracker,
                 &tool_log,
+                &provider_router,
+                &attempt_ledger,
+                &next_attempt_id,
                 t_global,
                 3,
                 "agent-3",
@@ -2096,6 +2237,15 @@ fn live_vc_ten_agent_concurrent_proof() {
         .map(|s| s.private_mb)
         .fold(ram_10_agents_end.private_mb, f64::max);
 
+    let mut all_module_files: Vec<PathBuf> = fs::read_dir(&src_dir)
+        .expect("read src dir")
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("rs"))
+        .collect();
+    all_module_files.sort();
+    let workspace_integration_gate = run_workspace_integration_gate(&src_dir, &all_module_files);
+    let attempt_ledger_summary = attempt_ledger.lock().unwrap().summarize();
+
     let (merkle_root_final, verify) = {
         let s = sm.lock().unwrap();
         (s.root(), s.verify_detailed())
@@ -2194,6 +2344,8 @@ fn live_vc_ten_agent_concurrent_proof() {
         conflict_history_unresolved: conflict_stats.unresolved,
         tool_call_count: tool_call_log.len(),
         tool_call_log,
+        workspace_integration_gate,
+        attempt_ledger_summary,
     };
 
     let json_out = serde_json::to_string_pretty(&report).expect("serialize evidence report");
@@ -2219,7 +2371,9 @@ fn live_vc_ten_agent_concurrent_proof() {
          Total wall time:      {} ms\n\
          SiteMap Merkle root:  {} -> {} -> {}\n\
          SiteMap verify:       checked={}/{} valid={} corrupt={} missing={}\n\
-         OpLog ops:            {} | Conflicts: {} total / {} unresolved | Tool calls: {}",
+         OpLog ops:            {} | Conflicts: {} total / {} unresolved | Tool calls: {}\n\
+         Integration gate:     {} ({})\n\
+         Attempt ledger:       {} total / {} retries | P50={}ms P95={}ms MAX={}ms",
         report.build_profile,
         report.total_live_llm_calls,
         report.max_concurrent_llm_calls_in_flight,
@@ -2248,5 +2402,16 @@ fn live_vc_ten_agent_concurrent_proof() {
         report.conflict_history_total,
         report.conflict_history_unresolved,
         report.tool_call_count,
+        if report.workspace_integration_gate.success {
+            "PASS"
+        } else {
+            "FAIL"
+        },
+        report.workspace_integration_gate.summary,
+        report.attempt_ledger_summary.total_attempts,
+        report.attempt_ledger_summary.retry_attempts,
+        report.attempt_ledger_summary.p50_latency_ms,
+        report.attempt_ledger_summary.p95_latency_ms,
+        report.attempt_ledger_summary.max_latency_ms,
     );
 }
