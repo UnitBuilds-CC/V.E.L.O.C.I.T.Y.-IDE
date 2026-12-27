@@ -649,8 +649,8 @@ impl WriteGate {
                  to avoid breaking calls from Alice's agent ({}).",
                 conflict.existing_lock.file_path.display(),
                 conflict.requested_lock.file_path.display(),
-                conflict.existing_lock.agent_id,
-                conflict.requested_lock.agent_id
+                conflict.requested_lock.agent_id,
+                conflict.existing_lock.agent_id
             ),
             ConflictKind::ScopeOverlap => format!(
                 "MEDIATION CONTRACT:\n\
@@ -980,6 +980,39 @@ mod tests {
         assert_eq!(
             abort.detected_symbol.as_deref(),
             Some("encode_frame_header")
+        );
+    }
+
+    #[test]
+    fn resolve_conflict_semantic_names_callee_as_bob_and_caller_as_alice() {
+        let gate = WriteGate::new();
+        let temp = TempDir::new().unwrap();
+        let mut sm = SiteMap::open(temp.path(), 0).unwrap();
+        let caller = PathBuf::from("src/gpu_compositor.rs");
+        let callee = PathBuf::from("src/mojo_ipc.rs");
+        sm.put_file_snapshot(
+            "src/gpu_compositor.rs",
+            &[VcTriple {
+                subject_hash: path_identity_hash(&caller),
+                predicate_id: 2,
+                object_hash: path_identity_hash(&callee),
+            }],
+        )
+        .unwrap();
+
+        gate.acquire(caller, (1, 15), "agent-2".to_string(), Some(&sm))
+            .unwrap();
+        let conflict = gate
+            .acquire(callee, (1, 15), "agent-3".to_string(), Some(&sm))
+            .expect_err("expected semantic coupling conflict");
+        let contract = gate.resolve_conflict(&conflict);
+        assert!(
+            contract.contains("Bob's agent (agent-3) must create a backward-compatible"),
+            "expected callee agent-3 as Bob: {contract}"
+        );
+        assert!(
+            contract.contains("Alice's agent (agent-2)"),
+            "expected caller agent-2 as Alice: {contract}"
         );
     }
 }

@@ -547,6 +547,62 @@ fn call_live_llm(
     res
 }
 
+fn extract_public_symbols(src: &str) -> Vec<String> {
+    let mut syms = Vec::new();
+    for line in src.lines() {
+        let trimmed = line.trim();
+        for kw in [
+            "pub struct ",
+            "pub enum ",
+            "pub trait ",
+            "pub fn ",
+            "pub async fn ",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(kw) {
+                let ident: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !ident.is_empty() && !syms.contains(&ident) {
+                    syms.push(ident);
+                }
+            }
+        }
+    }
+    syms
+}
+
+/// Reject silent code-gutting on iterative self-fix turns: every previously
+/// verified `pub` item must be retained and the file cannot shrink below 65%
+/// of its previous verified byte length (for modules >= 200 bytes).
+fn check_anti_gutting_gate(prev_verified: &str, candidate: &str) -> Result<(), String> {
+    if prev_verified.is_empty() {
+        return Ok(());
+    }
+    let prev_syms = extract_public_symbols(prev_verified);
+    let cand_syms = extract_public_symbols(candidate);
+    let missing: Vec<String> = prev_syms
+        .into_iter()
+        .filter(|s| !cand_syms.contains(s))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "anti-gutting gate rejected edit: missing previously verified public symbol(s): {}",
+            missing.join(", ")
+        ));
+    }
+    let min_bytes = (prev_verified.len() * 65) / 100;
+    if prev_verified.len() >= 200 && candidate.len() < min_bytes {
+        return Err(format!(
+            "anti-gutting gate rejected edit: candidate shrank from {}B to {}B (< 65% floor of {}B)",
+            prev_verified.len(),
+            candidate.len(),
+            min_bytes
+        ));
+    }
+    Ok(())
+}
+
 fn rustc_compile_check(crate_entry: &Path, out_rlib: &Path) -> Result<(), String> {
     let output = Command::new("rustc")
         .args(["--edition", "2021", "--crate-type", "lib"])
@@ -706,7 +762,9 @@ fn run_chromium_subsystem_turns(
                 cur_code = cf;
             }
             fs::write(abs_rs, &cur_code).expect("write turn candidate");
-            let res = if is_final {
+            let res = if let Err(gut_err) = check_anti_gutting_gate(&verified_code, &cur_code) {
+                Err(gut_err)
+            } else if is_final {
                 rustc_test_check(abs_rs, abs_test_bin)
                     .map(|n| format!("rustc --test PASS ({n} tests executed)"))
             } else {
