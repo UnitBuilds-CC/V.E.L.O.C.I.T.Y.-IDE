@@ -5,6 +5,329 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BuildExecutionTarget {
+    Local,
+    RemoteDrone { endpoint: String },
+}
+
+/// Resolve whether compilation checks run locally or offload to a shared
+/// Velocity Drone remote build pool configured via `VELOCITY_REMOTE_BUILD_URL`.
+pub fn resolve_build_target() -> BuildExecutionTarget {
+    resolve_build_target_from(std::env::var("VELOCITY_REMOTE_BUILD_URL").ok().as_deref())
+}
+
+pub fn resolve_build_target_from(raw: Option<&str>) -> BuildExecutionTarget {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(url) => BuildExecutionTarget::RemoteDrone {
+            endpoint: url.trim_end_matches('/').to_string(),
+        },
+        None => BuildExecutionTarget::Local,
+    }
+}
+
+/// Memory footprint snapshot for the current process alongside its resolved
+/// build target, so cloud/K8s deployments can account for coordinator vs. build-pool RAM.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProcessTreeMemory {
+    pub working_set_bytes: u64,
+    pub private_bytes: u64,
+    pub target: String,
+}
+
+#[cfg(windows)]
+pub fn sample_current_process_memory() -> ProcessTreeMemory {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    let target = match resolve_build_target() {
+        BuildExecutionTarget::Local => "local".to_string(),
+        BuildExecutionTarget::RemoteDrone { endpoint } => format!("remote:{endpoint}"),
+    };
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
+    let cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    // SAFETY: `GetCurrentProcess()` returns a valid pseudo-handle for this process
+    // and `counters` is a writable `PROCESS_MEMORY_COUNTERS_EX` of size `cb`.
+    let ok = unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+            cb,
+        )
+    };
+    if ok.is_err() {
+        return ProcessTreeMemory {
+            working_set_bytes: 0,
+            private_bytes: 0,
+            target,
+        };
+    }
+    ProcessTreeMemory {
+        working_set_bytes: counters.WorkingSetSize as u64,
+        private_bytes: counters.PrivateUsage as u64,
+        target,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn sample_current_process_memory() -> ProcessTreeMemory {
+    let target = match resolve_build_target() {
+        BuildExecutionTarget::Local => "local".to_string(),
+        BuildExecutionTarget::RemoteDrone { endpoint } => format!("remote:{endpoint}"),
+    };
+    ProcessTreeMemory {
+        working_set_bytes: 0,
+        private_bytes: 0,
+        target,
+    }
+}
+
+static GATE_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntegrationGateReport {
+    pub success: bool,
+    pub target: BuildExecutionTarget,
+    pub modules_checked: Vec<String>,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub duration_ms: u64,
+    pub summary: String,
+}
+
+struct TempGateDir(PathBuf);
+
+impl Drop for TempGateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn parse_compiler_lines(combined: &str) -> (Vec<String>, Vec<String>) {
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    for line in combined.lines() {
+        if line.starts_with("error[") || line.starts_with("error:") {
+            errors.push(line.to_string());
+        } else if line.starts_with("warning:") || line.starts_with("warning[") {
+            warnings.push(line.to_string());
+        }
+    }
+    (errors, warnings)
+}
+
+fn sanitize_mod_ident(path: &std::path::Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("module");
+    let mut ident = String::with_capacity(stem.len());
+    for (i, ch) in stem.chars().enumerate() {
+        let ok = if i == 0 {
+            ch.is_ascii_alphabetic() || ch == '_'
+        } else {
+            ch.is_ascii_alphanumeric() || ch == '_'
+        };
+        ident.push(if ok { ch } else { '_' });
+    }
+    if ident.is_empty() {
+        "module".to_string()
+    } else {
+        ident
+    }
+}
+
+/// Run a workspace- or crate-level integration compile gate over all generated
+/// modules so cross-module type and signature drift is caught before completion.
+pub fn run_workspace_integration_gate(
+    output_root: &std::path::Path,
+    module_files: &[PathBuf],
+) -> IntegrationGateReport {
+    let start = std::time::Instant::now();
+    let target = resolve_build_target();
+    let modules_checked: Vec<String> = module_files
+        .iter()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .collect();
+
+    if output_root.join("Cargo.toml").is_file() {
+        let mut cmd = Command::new("cargo");
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000 /* CREATE_NO_WINDOW */);
+        }
+        let res = cmd
+            .arg("check")
+            .arg("--workspace")
+            .current_dir(output_root)
+            .output();
+        let duration_ms = start.elapsed().as_millis() as u64;
+        return match res {
+            Ok(output) => {
+                let combined = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let (errors, warnings) = parse_compiler_lines(&combined);
+                let success = output.status.success() && errors.is_empty();
+                let summary = if success {
+                    format!(
+                        "integration cargo check OK ({} warnings, {} ms)",
+                        warnings.len(),
+                        duration_ms
+                    )
+                } else {
+                    format!(
+                        "integration cargo check FAILED ({} errors, {} warnings, {} ms)",
+                        errors.len(),
+                        warnings.len(),
+                        duration_ms
+                    )
+                };
+                IntegrationGateReport {
+                    success,
+                    target,
+                    modules_checked,
+                    errors,
+                    warnings,
+                    duration_ms,
+                    summary,
+                }
+            }
+            Err(e) => IntegrationGateReport {
+                success: false,
+                target,
+                modules_checked,
+                errors: vec![format!("cargo check failed to run: {e}")],
+                warnings: Vec::new(),
+                duration_ms,
+                summary: format!("integration cargo check failed to spawn: {e}"),
+            },
+        };
+    }
+
+    let seq = GATE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_root = std::env::temp_dir().join(format!(
+        "velocity_int_gate_{}_{}_{}",
+        std::process::id(),
+        now_ms(),
+        seq
+    ));
+    let _guard = TempGateDir(temp_root.clone());
+    if let Err(e) = std::fs::create_dir_all(&temp_root) {
+        let duration_ms = start.elapsed().as_millis() as u64;
+        return IntegrationGateReport {
+            success: false,
+            target,
+            modules_checked,
+            errors: vec![format!("failed to create integration gate temp dir: {e}")],
+            warnings: Vec::new(),
+            duration_ms,
+            summary: format!("integration gate temp dir error: {e}"),
+        };
+    }
+
+    let mut lib_src = String::new();
+    let mut seen_idents: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for file in module_files {
+        let abs = if file.is_absolute() {
+            file.clone()
+        } else {
+            output_root.join(file)
+        };
+        let normalized = abs.to_string_lossy().replace('\\', "/");
+        let base_ident = sanitize_mod_ident(&abs);
+        let count = seen_idents.entry(base_ident.clone()).or_insert(0);
+        let ident = if *count == 0 {
+            base_ident
+        } else {
+            format!("{base_ident}_{}", *count)
+        };
+        *count += 1;
+        lib_src.push_str(&format!("#[path = \"{normalized}\"]\npub mod {ident};\n"));
+    }
+
+    let lib_path = temp_root.join("lib.rs");
+    if let Err(e) = std::fs::write(&lib_path, &lib_src) {
+        let duration_ms = start.elapsed().as_millis() as u64;
+        return IntegrationGateReport {
+            success: false,
+            target,
+            modules_checked,
+            errors: vec![format!("failed to write synthetic lib.rs: {e}")],
+            warnings: Vec::new(),
+            duration_ms,
+            summary: format!("integration gate write error: {e}"),
+        };
+    }
+
+    let mut cmd = Command::new("rustc");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000 /* CREATE_NO_WINDOW */);
+    }
+    let res = cmd
+        .arg("--crate-type")
+        .arg("lib")
+        .arg("--edition")
+        .arg("2021")
+        .arg(&lib_path)
+        .arg("--out-dir")
+        .arg(&temp_root)
+        .output();
+    let duration_ms = start.elapsed().as_millis() as u64;
+
+    match res {
+        Ok(output) => {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let (errors, warnings) = parse_compiler_lines(&combined);
+            let success = output.status.success() && errors.is_empty();
+            let summary = if success {
+                format!(
+                    "integration rustc OK ({} modules, {} warnings, {} ms)",
+                    modules_checked.len(),
+                    warnings.len(),
+                    duration_ms
+                )
+            } else {
+                format!(
+                    "integration rustc FAILED ({} modules, {} errors, {} warnings, {} ms)",
+                    modules_checked.len(),
+                    errors.len(),
+                    warnings.len(),
+                    duration_ms
+                )
+            };
+            IntegrationGateReport {
+                success,
+                target,
+                modules_checked,
+                errors,
+                warnings,
+                duration_ms,
+                summary,
+            }
+        }
+        Err(e) => IntegrationGateReport {
+            success: false,
+            target,
+            modules_checked,
+            errors: vec![format!("rustc failed to run: {e}")],
+            warnings: Vec::new(),
+            duration_ms,
+            summary: format!("integration rustc failed to spawn: {e}"),
+        },
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct BuildDiagnostics {
     pub timestamp_ms: u64,
@@ -558,5 +881,74 @@ mod tests {
         assert!(serialized.contains("success true"));
         assert!(serialized.contains("warning_count 1"));
         assert!(serialized.contains("issue\twarning\t0\twarn1"));
+    }
+
+    #[test]
+    fn resolve_build_target_handles_local_and_remote_drone() {
+        assert_eq!(resolve_build_target_from(None), BuildExecutionTarget::Local);
+        assert_eq!(
+            resolve_build_target_from(Some("   ")),
+            BuildExecutionTarget::Local
+        );
+        assert_eq!(
+            resolve_build_target_from(Some("https://drone.internal:9443/")),
+            BuildExecutionTarget::RemoteDrone {
+                endpoint: "https://drone.internal:9443".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn sample_current_process_memory_returns_nonzero_on_windows() {
+        let mem = sample_current_process_memory();
+        assert!(!mem.target.is_empty());
+        #[cfg(windows)]
+        assert!(mem.working_set_bytes > 0);
+    }
+
+    #[test]
+    fn workspace_integration_gate_passes_for_compatible_modules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let types_rs = tmp.path().join("dom_types.rs");
+        let render_rs = tmp.path().join("render_node.rs");
+        std::fs::write(
+            &types_rs,
+            "pub struct BoxMetrics { pub width: u32, pub height: u32 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &render_rs,
+            "use crate::dom_types::BoxMetrics;\npub fn area(m: &BoxMetrics) -> u32 { m.width * m.height }\n",
+        )
+        .unwrap();
+
+        let report = run_workspace_integration_gate(tmp.path(), &[types_rs, render_rs]);
+        assert!(
+            report.success,
+            "expected pass, got errors: {:?}",
+            report.errors
+        );
+        assert_eq!(report.modules_checked.len(), 2);
+        assert!(report.errors.is_empty());
+    }
+
+    #[test]
+    fn workspace_integration_gate_catches_cross_module_type_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let types_rs = tmp.path().join("ipc_types.rs");
+        let gpu_rs = tmp.path().join("gpu_client.rs");
+        std::fs::write(&types_rs, "pub struct FrameId(pub u64);\n").unwrap();
+        std::fs::write(
+            &gpu_rs,
+            "use crate::ipc_types::FrameId;\npub fn bad() -> FrameId { FrameId(\"wrong\") }\n",
+        )
+        .unwrap();
+
+        let report = run_workspace_integration_gate(tmp.path(), &[types_rs, gpu_rs]);
+        assert!(
+            !report.success,
+            "expected cross-module type mismatch failure"
+        );
+        assert!(!report.errors.is_empty());
     }
 }

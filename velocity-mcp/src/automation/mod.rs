@@ -16,14 +16,20 @@ pub mod principal;
 pub mod replication;
 pub mod sectors;
 pub mod site_map_support;
+pub mod swarm_scheduler;
+pub mod symbol_patch;
 pub mod task_router;
 pub mod tester;
 pub mod watcher;
 pub mod write_gate;
 
-pub use audit::{caused_by, engagement};
+pub use audit::{
+    caused_by, engagement, AttemptAuditLedger, AttemptOutcome, AttemptRecord,
+    AttemptTelemetrySummary,
+};
 pub use build_runner::{
-    read_latest_diagnostics, run_cargo_check, run_self_check, spawn_build_watcher, BuildDiagnostics,
+    read_latest_diagnostics, run_cargo_check, run_self_check, run_workspace_integration_gate,
+    spawn_build_watcher, BuildDiagnostics, IntegrationGateReport,
 };
 pub use change_attribution::{Attribution, ChangeAttributor};
 pub use coordinator::WorkspaceCoordinator;
@@ -46,6 +52,12 @@ pub use replication::{
 };
 pub use sectors::{plan_sectors, SectorOptions, SectorPlan, SectorTotals, SectorUnit};
 pub use site_map_support::{open_workspace_site_map, resolve_weight_root};
+pub use swarm_scheduler::{
+    BreakerAction, LaneState, RejectionCircuitBreaker, ScheduledTask, SwarmScheduler, TaskStatus,
+};
 pub use task_router::RoutedSubAgentTask;
 pub use watcher::spawn_ast_watcher;
-pub use write_gate::{Conflict, ConflictKind, EditLock, WriteGate, WHOLE_SCOPE};
+pub use write_gate::{
+    Conflict, ConflictKind, EditLock, IntentReservation, StreamAbortSignal, StreamConflictSniffer,
+    WriteGate, WHOLE_SCOPE,
+};

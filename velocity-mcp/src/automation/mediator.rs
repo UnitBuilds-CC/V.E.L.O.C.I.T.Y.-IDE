@@ -16,7 +16,9 @@ use velocity_ide::site_map::SiteMap;
 
 // Re-export the shared lock vocabulary so `crate::automation::mediator::{EditLock,
 // Conflict, ConflictKind}` keep resolving for the GUI renderer and orchestrator scope.
-pub use crate::automation::write_gate::{Conflict, ConflictKind, EditLock};
+pub use crate::automation::write_gate::{
+    Conflict, ConflictKind, EditLock, IntentReservation, StreamAbortSignal, StreamConflictSniffer,
+};
 
 pub struct MediatorArena {
     gate: Arc<WriteGate>,
@@ -89,6 +91,50 @@ impl MediatorArena {
     /// Generate an adapter or contract resolution for a conflict.
     pub fn resolve_conflict(&self, conflict: &Conflict) -> String {
         self.gate.resolve_conflict(conflict)
+    }
+
+    /// Acquire a symbol-level lock so unrelated symbols in the same file proceed in parallel.
+    pub fn acquire_symbol(
+        &self,
+        file_path: PathBuf,
+        symbol: String,
+        intent_summary: Option<String>,
+        agent_id: String,
+        site_map: &SiteMap,
+    ) -> Result<(), Conflict> {
+        self.gate
+            .acquire_symbol(file_path, symbol, intent_summary, agent_id, Some(site_map))
+    }
+
+    /// Pre-stream intent reservation returning conflict guidance before token 1 is generated.
+    pub fn reserve_intent(
+        &self,
+        file_path: PathBuf,
+        line_range: (usize, usize),
+        symbol: Option<String>,
+        intent_summary: String,
+        agent_id: String,
+        site_map: &SiteMap,
+    ) -> IntentReservation {
+        self.gate.reserve_intent(
+            file_path,
+            line_range,
+            symbol,
+            intent_summary,
+            agent_id,
+            Some(site_map),
+        )
+    }
+
+    /// Construct a mid-stream conflict sniffer backed by this arena's shared gate.
+    pub fn stream_sniffer<'a>(
+        &'a self,
+        agent_id: String,
+        default_file: PathBuf,
+        site_map: &'a SiteMap,
+    ) -> StreamConflictSniffer<'a> {
+        self.gate
+            .stream_sniffer(agent_id, default_file, Some(site_map))
     }
 }
 

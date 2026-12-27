@@ -22,7 +22,121 @@
 
 use super::oplog::{Op, OpSet};
 use super::principal::OpId;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+/// Outcome classification for a single LLM / compiler-gate attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttemptOutcome {
+    Landed,
+    CompileRejected,
+    StreamAbortedConflict,
+    ProviderError,
+    HedgedCancelled,
+}
+
+/// Immutable per-attempt telemetry record covering every retry, token count,
+/// USD cost, latency, and outcome.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AttemptRecord {
+    pub attempt_id: u64,
+    pub agent_id: String,
+    pub lane_id: String,
+    pub turn_index: u32,
+    pub retry_index: u32,
+    pub provider: String,
+    pub model: String,
+    pub latency_ms: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+    pub outcome: AttemptOutcome,
+    pub diagnostic: Option<String>,
+}
+
+/// Strictly derived summary computed exclusively from recorded [`AttemptRecord`]s.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AttemptTelemetrySummary {
+    pub total_attempts: usize,
+    pub retry_attempts: usize,
+    pub landed_attempts: usize,
+    pub compile_rejected_attempts: usize,
+    pub stream_aborted_attempts: usize,
+    pub provider_error_attempts: usize,
+    pub hedged_cancelled_attempts: usize,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_cost_usd: f64,
+    pub p50_latency_ms: u64,
+    pub p95_latency_ms: u64,
+    pub max_latency_ms: u64,
+    pub per_agent_final_status: BTreeMap<String, AttemptOutcome>,
+}
+
+/// Append-only audit ledger for per-attempt orchestration telemetry.
+#[derive(Debug, Clone, Default)]
+pub struct AttemptAuditLedger {
+    records: Vec<AttemptRecord>,
+}
+
+impl AttemptAuditLedger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(&mut self, record: AttemptRecord) {
+        self.records.push(record);
+    }
+
+    pub fn records(&self) -> &[AttemptRecord] {
+        &self.records
+    }
+
+    pub fn summarize(&self) -> AttemptTelemetrySummary {
+        let mut summary = AttemptTelemetrySummary {
+            total_attempts: self.records.len(),
+            ..Default::default()
+        };
+
+        let mut latencies: Vec<u64> = Vec::with_capacity(self.records.len());
+        for rec in &self.records {
+            if rec.retry_index > 0 {
+                summary.retry_attempts += 1;
+            }
+            match rec.outcome {
+                AttemptOutcome::Landed => summary.landed_attempts += 1,
+                AttemptOutcome::CompileRejected => summary.compile_rejected_attempts += 1,
+                AttemptOutcome::StreamAbortedConflict => summary.stream_aborted_attempts += 1,
+                AttemptOutcome::ProviderError => summary.provider_error_attempts += 1,
+                AttemptOutcome::HedgedCancelled => summary.hedged_cancelled_attempts += 1,
+            }
+            summary.total_input_tokens += rec.input_tokens;
+            summary.total_output_tokens += rec.output_tokens;
+            summary.total_cost_usd += rec.cost_usd;
+            latencies.push(rec.latency_ms);
+            summary
+                .per_agent_final_status
+                .insert(rec.agent_id.clone(), rec.outcome);
+        }
+
+        if !latencies.is_empty() {
+            latencies.sort_unstable();
+            summary.p50_latency_ms = percentile_nearest_rank(&latencies, 50);
+            summary.p95_latency_ms = percentile_nearest_rank(&latencies, 95);
+            summary.max_latency_ms = *latencies.last().unwrap_or(&0);
+        }
+
+        summary
+    }
+}
+
+fn percentile_nearest_rank(sorted: &[u64], pct: usize) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let rank = (pct * sorted.len()).div_ceil(100).max(1);
+    sorted[(rank - 1).min(sorted.len() - 1)]
+}
 
 /// Every op a governance request authorized, transitively.
 ///
@@ -200,5 +314,156 @@ mod tests {
         // Bodies are the real ops, so the renderer can read principal + intent.
         assert_eq!(trail[0].intent, "intent-a#1");
         assert_eq!(trail[0].authorized_by.as_deref(), Some("R"));
+    }
+
+    fn make_attempt(
+        attempt_id: u64,
+        agent_id: &str,
+        turn_index: u32,
+        retry_index: u32,
+        latency_ms: u64,
+        input_tokens: u64,
+        output_tokens: u64,
+        cost_usd: f64,
+        outcome: AttemptOutcome,
+    ) -> AttemptRecord {
+        AttemptRecord {
+            attempt_id,
+            agent_id: agent_id.to_string(),
+            lane_id: format!("lane-{agent_id}"),
+            turn_index,
+            retry_index,
+            provider: "cloudflare".to_string(),
+            model: "llama-3.3-70b".to_string(),
+            latency_ms,
+            input_tokens,
+            output_tokens,
+            cost_usd,
+            outcome,
+            diagnostic: None,
+        }
+    }
+
+    #[test]
+    fn attempt_ledger_tracks_retries_tokens_cost_and_percentiles() {
+        let mut ledger = AttemptAuditLedger::new();
+        ledger.record(make_attempt(
+            1,
+            "agent-0",
+            0,
+            0,
+            10_000,
+            1_000,
+            500,
+            0.002,
+            AttemptOutcome::CompileRejected,
+        ));
+        ledger.record(make_attempt(
+            2,
+            "agent-0",
+            0,
+            1,
+            12_000,
+            1_200,
+            600,
+            0.003,
+            AttemptOutcome::Landed,
+        ));
+        ledger.record(make_attempt(
+            3,
+            "agent-1",
+            0,
+            0,
+            20_000,
+            800,
+            400,
+            0.001,
+            AttemptOutcome::StreamAbortedConflict,
+        ));
+        ledger.record(make_attempt(
+            4,
+            "agent-2",
+            0,
+            0,
+            40_000,
+            900,
+            300,
+            0.004,
+            AttemptOutcome::HedgedCancelled,
+        ));
+        ledger.record(make_attempt(
+            5,
+            "agent-3",
+            0,
+            1,
+            5_000,
+            500,
+            200,
+            0.001,
+            AttemptOutcome::ProviderError,
+        ));
+
+        let summary = ledger.summarize();
+        assert_eq!(summary.total_attempts, 5);
+        assert_eq!(summary.retry_attempts, 2);
+        assert_eq!(summary.landed_attempts, 1);
+        assert_eq!(summary.compile_rejected_attempts, 1);
+        assert_eq!(summary.stream_aborted_attempts, 1);
+        assert_eq!(summary.hedged_cancelled_attempts, 1);
+        assert_eq!(summary.provider_error_attempts, 1);
+        assert_eq!(summary.total_input_tokens, 4_400);
+        assert_eq!(summary.total_output_tokens, 2_000);
+        assert!((summary.total_cost_usd - 0.011).abs() < 1e-12);
+        assert_eq!(summary.p50_latency_ms, 12_000);
+        assert_eq!(summary.p95_latency_ms, 40_000);
+        assert_eq!(summary.max_latency_ms, 40_000);
+    }
+
+    #[test]
+    fn attempt_ledger_derives_final_agent_status_strictly_from_last_attempt() {
+        let mut ledger = AttemptAuditLedger::new();
+        ledger.record(make_attempt(
+            1,
+            "agent-1",
+            0,
+            0,
+            10_000,
+            1_000,
+            400,
+            0.002,
+            AttemptOutcome::Landed,
+        ));
+        ledger.record(make_attempt(
+            2,
+            "agent-1",
+            1,
+            0,
+            14_000,
+            1_100,
+            450,
+            0.002,
+            AttemptOutcome::CompileRejected,
+        ));
+        ledger.record(make_attempt(
+            3,
+            "agent-3",
+            0,
+            0,
+            9_000,
+            900,
+            300,
+            0.001,
+            AttemptOutcome::Landed,
+        ));
+
+        let summary = ledger.summarize();
+        assert_eq!(
+            summary.per_agent_final_status.get("agent-1"),
+            Some(&AttemptOutcome::CompileRejected)
+        );
+        assert_eq!(
+            summary.per_agent_final_status.get("agent-3"),
+            Some(&AttemptOutcome::Landed)
+        );
     }
 }

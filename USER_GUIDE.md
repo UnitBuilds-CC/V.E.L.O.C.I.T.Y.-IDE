@@ -2307,6 +2307,7 @@ interactive session has a human at the keyboard and is bounded by that instead.
 | `VELOCITY_WRITE_TURN_MAX_TOKENS` | Room reserved for a forced write-only turn's reply, also clamped to a quarter of the model's window | 18000 |
 | `VELOCITY_PRELOAD_MAX_BYTES` | Bytes of named target files inlined into a dispatch brief | 12000 |
 | `VELOCITY_SINGLE_MODEL_DISPATCH` | `1` or `true` (case-insensitive) evaluates exactly one model: no provider fallback ladder and no chain widening | off |
+| `VELOCITY_REMOTE_BUILD_URL` | Base URL of a shared Velocity Drone remote build pool for offloading compilation checks (trailing slash stripped); blank or unset compiles locally | local |
 
 ### Tool rate limiting
 

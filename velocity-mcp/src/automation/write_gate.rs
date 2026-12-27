@@ -18,7 +18,7 @@
 //! coordination bus claims route through [`WriteGate::claim_whole_file`].
 
 use crate::safety::SafeMutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -47,6 +47,13 @@ pub struct EditLock {
     /// time, so the coordination bus's `lock_details` (stale-claim reporting) reads
     /// this instead. Set once at acquisition; never used for conflict decisions.
     pub claimed_unix: u64,
+    /// Optional symbol identifier (e.g. function, struct, or enum name) for
+    /// fine-grained intra-file locking. When both locks on the same file carry
+    /// distinct symbols, they do not collide.
+    pub symbol: Option<String>,
+    /// Optional human-readable intent description injected into peer prompts
+    /// during pre-stream reservation conflicts.
+    pub intent_summary: Option<String>,
 }
 
 /// The class of overlap that blocked an acquisition.
@@ -132,6 +139,151 @@ fn canonicalize_scope_path(path: &Path) -> String {
     normalized.join("/")
 }
 
+/// Outcome of a pre-stream intent reservation check before opening an LLM stream.
+#[derive(Clone, Debug)]
+pub enum IntentReservation {
+    /// The lease was acquired cleanly; the agent may proceed to stream immediately.
+    Acquired,
+    /// A peer already holds an overlapping lease. Inject `prompt_injection` before
+    /// generating token 1 so the agent adapts instead of wasting tokens on a collision.
+    ConflictGuidance {
+        conflict: Box<Conflict>,
+        prompt_injection: String,
+    },
+}
+
+/// Signal emitted mid-stream by [`StreamConflictSniffer`] when generated code touches
+/// a symbol, file directive, or semantically coupled callee held by another agent.
+#[derive(Clone, Debug)]
+pub struct StreamAbortSignal {
+    pub detected_symbol: Option<String>,
+    pub detected_file: PathBuf,
+    pub conflict: Conflict,
+    pub mediation_contract: String,
+}
+
+/// Incremental mid-stream scanner that intercepts colliding declarations before an LLM
+/// HTTP stream finishes generating wasted tokens.
+pub struct StreamConflictSniffer<'a> {
+    gate: &'a WriteGate,
+    site_map: Option<&'a SiteMap>,
+    agent_id: String,
+    default_file: PathBuf,
+    current_file: PathBuf,
+    buffer: String,
+    checked_symbols: HashSet<(String, String)>,
+}
+
+impl<'a> StreamConflictSniffer<'a> {
+    pub fn new(
+        gate: &'a WriteGate,
+        site_map: Option<&'a SiteMap>,
+        agent_id: String,
+        default_file: PathBuf,
+    ) -> Self {
+        let current_file = default_file.clone();
+        Self {
+            gate,
+            site_map,
+            agent_id,
+            default_file,
+            current_file,
+            buffer: String::new(),
+            checked_symbols: HashSet::new(),
+        }
+    }
+
+    /// Feed a streamed text chunk. Returns `Some(StreamAbortSignal)` on the first
+    /// detected collision against another agent's active lock (including semantic
+    /// caller/callee coupling when a [`SiteMap`] is provided).
+    pub fn feed(&mut self, chunk: &str) -> Option<StreamAbortSignal> {
+        self.buffer.push_str(chunk);
+        let complete_len = self.buffer.rfind('\n')? + 1;
+        let completed = self.buffer[..complete_len].to_string();
+        self.buffer.drain(..complete_len);
+
+        for line in completed.lines() {
+            let trimmed = line.trim();
+            if let Some(path_str) = trimmed.strip_prefix("// file:") {
+                let p = path_str.trim();
+                if !p.is_empty() {
+                    self.current_file = PathBuf::from(p);
+                    if let Err(conflict) = self.gate.check_conflict(
+                        &self.current_file,
+                        (1, 1),
+                        None,
+                        &self.agent_id,
+                        self.site_map,
+                    ) {
+                        let mediation_contract = self.gate.resolve_conflict(&conflict);
+                        return Some(StreamAbortSignal {
+                            detected_symbol: None,
+                            detected_file: self.current_file.clone(),
+                            conflict,
+                            mediation_contract,
+                        });
+                    }
+                }
+                continue;
+            }
+
+            if let Some(sym) = extract_rust_decl_symbol(trimmed) {
+                let file_key = canonicalize_scope_path(&self.current_file);
+                if self.checked_symbols.insert((file_key, sym.clone())) {
+                    if let Err(conflict) = self.gate.check_conflict(
+                        &self.current_file,
+                        (1, 1),
+                        Some(sym.as_str()),
+                        &self.agent_id,
+                        self.site_map,
+                    ) {
+                        let mediation_contract = self.gate.resolve_conflict(&conflict);
+                        return Some(StreamAbortSignal {
+                            detected_symbol: Some(sym),
+                            detected_file: self.current_file.clone(),
+                            conflict,
+                            mediation_contract,
+                        });
+                    }
+                }
+            }
+        }
+        let _ = &self.default_file;
+        None
+    }
+}
+
+fn extract_rust_decl_symbol(trimmed_line: &str) -> Option<String> {
+    let prefixes = [
+        "pub fn ",
+        "pub async fn ",
+        "async fn ",
+        "fn ",
+        "pub struct ",
+        "struct ",
+        "pub enum ",
+        "enum ",
+        "impl ",
+    ];
+    for prefix in prefixes {
+        if let Some(rest) = trimmed_line.strip_prefix(prefix) {
+            let rest = if prefix == "impl " {
+                rest.split_whitespace().last().unwrap_or(rest)
+            } else {
+                rest
+            };
+            let ident: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !ident.is_empty() {
+                return Some(ident);
+            }
+        }
+    }
+    None
+}
+
 /// The single authoritative lock table shared by every write path.
 pub struct WriteGate {
     locks: Mutex<HashMap<PathBuf, Vec<EditLock>>>,
@@ -163,29 +315,161 @@ impl WriteGate {
         agent_id: String,
         site_map: Option<&SiteMap>,
     ) -> Result<(), Conflict> {
+        self.acquire_with_metadata(file_path, line_range, None, None, agent_id, site_map)
+    }
+
+    /// Acquire a symbol-level lock on `file_path`. Two agents editing distinct
+    /// symbols in the same file proceed concurrently without false-positive
+    /// conflicts; editing the same symbol (or colliding with a legacy range/whole-file
+    /// lock or semantic caller/callee edge) returns `Err(Conflict)`.
+    pub fn acquire_symbol(
+        &self,
+        file_path: PathBuf,
+        symbol: String,
+        intent_summary: Option<String>,
+        agent_id: String,
+        site_map: Option<&SiteMap>,
+    ) -> Result<(), Conflict> {
+        self.acquire_with_metadata(
+            file_path,
+            (1, 1),
+            Some(symbol),
+            intent_summary,
+            agent_id,
+            site_map,
+        )
+    }
+
+    /// Pre-stream intent reservation. Call before opening an LLM HTTP request:
+    /// if a peer already holds an overlapping lock, returns structured guidance
+    /// naming the peer and its intent so the prompt adapts before token 1.
+    pub fn reserve_intent(
+        &self,
+        file_path: PathBuf,
+        line_range: (usize, usize),
+        symbol: Option<String>,
+        intent_summary: String,
+        agent_id: String,
+        site_map: Option<&SiteMap>,
+    ) -> IntentReservation {
+        match self.acquire_with_metadata(
+            file_path.clone(),
+            line_range,
+            symbol.clone(),
+            Some(intent_summary),
+            agent_id,
+            site_map,
+        ) {
+            Ok(()) => IntentReservation::Acquired,
+            Err(conflict) => {
+                let peer_intent = conflict
+                    .existing_lock
+                    .intent_summary
+                    .as_deref()
+                    .unwrap_or("active concurrent edit");
+                let sym_note = conflict
+                    .existing_lock
+                    .symbol
+                    .as_deref()
+                    .map(|s| format!(" (symbol `{s}`)"))
+                    .unwrap_or_default();
+                let prompt_injection = format!(
+                    "PRE-STREAM CONFLICT NOTICE: Agent `{}` already holds `{}`{} with intent: \"{}\".\n{}\nCoordinate your edit to preserve compatibility before generating final code.",
+                    conflict.existing_lock.agent_id,
+                    conflict.existing_lock.file_path.display(),
+                    sym_note,
+                    peer_intent,
+                    self.resolve_conflict(&conflict)
+                );
+                IntentReservation::ConflictGuidance {
+                    conflict: Box::new(conflict),
+                    prompt_injection,
+                }
+            }
+        }
+    }
+
+    /// Build a mid-stream conflict sniffer bound to this gate.
+    pub fn stream_sniffer<'a>(
+        &'a self,
+        agent_id: String,
+        default_file: PathBuf,
+        site_map: Option<&'a SiteMap>,
+    ) -> StreamConflictSniffer<'a> {
+        StreamConflictSniffer::new(self, site_map, agent_id, default_file)
+    }
+
+    /// Non-mutating conflict check used by [`StreamConflictSniffer`].
+    fn check_conflict(
+        &self,
+        file_path: &Path,
+        line_range: (usize, usize),
+        symbol: Option<&str>,
+        agent_id: &str,
+        site_map: Option<&SiteMap>,
+    ) -> Result<(), Conflict> {
+        let locks_guard = self.locks.lock_safe();
+        let requested = EditLock {
+            file_path: file_path.to_path_buf(),
+            line_range,
+            agent_id: agent_id.to_string(),
+            timestamp: Instant::now(),
+            claimed_unix: now_unix(),
+            symbol: symbol.map(str::to_string),
+            intent_summary: None,
+        };
+        Self::find_conflict_locked(&locks_guard, &requested, site_map)
+    }
+
+    fn acquire_with_metadata(
+        &self,
+        file_path: PathBuf,
+        line_range: (usize, usize),
+        symbol: Option<String>,
+        intent_summary: Option<String>,
+        agent_id: String,
+        site_map: Option<&SiteMap>,
+    ) -> Result<(), Conflict> {
         self.prune_stale(LOCK_TTL);
         let mut locks_guard = self.locks.lock_safe();
 
         let requested = EditLock {
             file_path: file_path.clone(),
             line_range,
-            agent_id: agent_id.clone(),
+            agent_id,
             timestamp: Instant::now(),
             claimed_unix: now_unix(),
+            symbol,
+            intent_summary,
         };
 
-        let requested_canonical = canonicalize_scope_path(&file_path);
-        let requested_is_dir = is_dir_scope(&file_path, line_range);
+        Self::find_conflict_locked(&locks_guard, &requested, site_map)?;
 
-        // 1. Direct path overlap and exact-file line overlap checks.
+        // Insert new lock
+        locks_guard.entry(file_path).or_default().push(requested);
+        Ok(())
+    }
+
+    fn find_conflict_locked(
+        locks_guard: &HashMap<PathBuf, Vec<EditLock>>,
+        requested: &EditLock,
+        site_map: Option<&SiteMap>,
+    ) -> Result<(), Conflict> {
+        let file_path = &requested.file_path;
+        let line_range = requested.line_range;
+        let agent_id = &requested.agent_id;
+        let requested_canonical = canonicalize_scope_path(file_path);
+        let requested_is_dir = is_dir_scope(file_path, line_range);
+
+        // 1. Direct path overlap, symbol-level lock check, and exact-file line overlap.
         for (other_path, other_locks) in locks_guard.iter() {
             for existing in other_locks {
-                if existing.agent_id == agent_id {
+                if existing.agent_id == *agent_id {
                     continue;
                 }
 
                 let existing_is_dir = is_dir_scope(other_path, existing.line_range);
-                if !scopes_overlap(&file_path, requested_is_dir, other_path, existing_is_dir) {
+                if !scopes_overlap(file_path, requested_is_dir, other_path, existing_is_dir) {
                     continue;
                 }
 
@@ -193,13 +477,25 @@ impl WriteGate {
                     && !existing_is_dir
                     && canonicalize_scope_path(other_path) == requested_canonical
                 {
+                    if let (Some(req_sym), Some(exist_sym)) = (&requested.symbol, &existing.symbol)
+                    {
+                        if req_sym == exist_sym {
+                            return Err(Conflict {
+                                file_path: file_path.clone(),
+                                existing_lock: existing.clone(),
+                                requested_lock: requested.clone(),
+                                kind: ConflictKind::DirectLine,
+                            });
+                        }
+                        continue;
+                    }
                     let (req_start, req_end) = line_range;
                     let (exist_start, exist_end) = existing.line_range;
                     if req_start <= exist_end && req_end >= exist_start {
                         return Err(Conflict {
                             file_path: file_path.clone(),
                             existing_lock: existing.clone(),
-                            requested_lock: requested,
+                            requested_lock: requested.clone(),
                             kind: ConflictKind::DirectLine,
                         });
                     }
@@ -209,7 +505,7 @@ impl WriteGate {
                 return Err(Conflict {
                     file_path: file_path.clone(),
                     existing_lock: existing.clone(),
-                    requested_lock: requested,
+                    requested_lock: requested.clone(),
                     kind: ConflictKind::ScopeOverlap,
                 });
             }
@@ -219,19 +515,19 @@ impl WriteGate {
         //    site map is provided (the mediator/orchestrator path); whole-file claims
         //    pass None and therefore are never blocked by a coupling they never saw.
         if let Some(site_map) = site_map {
-            let file_identity_hash = path_identity_hash(&file_path);
+            let file_identity_hash = path_identity_hash(file_path);
             let callers = site_map.get_callers(file_identity_hash);
 
             for (other_path, other_locks) in locks_guard.iter() {
                 if canonicalize_scope_path(other_path) != requested_canonical {
                     for existing in other_locks {
-                        if existing.agent_id != agent_id {
+                        if existing.agent_id != *agent_id {
                             let other_identity_hash = path_identity_hash(other_path);
                             if callers.contains(&other_identity_hash) {
                                 return Err(Conflict {
                                     file_path: file_path.clone(),
                                     existing_lock: existing.clone(),
-                                    requested_lock: requested,
+                                    requested_lock: requested.clone(),
                                     kind: ConflictKind::Semantic,
                                 });
                             }
@@ -241,8 +537,6 @@ impl WriteGate {
             }
         }
 
-        // Insert new lock
-        locks_guard.entry(file_path).or_default().push(requested);
         Ok(())
     }
 
@@ -509,6 +803,8 @@ mod tests {
                     agent_id: "fresh-agent".to_string(),
                     timestamp: Instant::now(),
                     claimed_unix: now_unix(),
+                    symbol: None,
+                    intent_summary: None,
                 }],
             );
             locks.insert(
@@ -519,6 +815,8 @@ mod tests {
                     agent_id: "stale-agent".to_string(),
                     timestamp: Instant::now() - Duration::from_secs(30),
                     claimed_unix: now_unix(),
+                    symbol: None,
+                    intent_summary: None,
                 }],
             );
         }
@@ -543,5 +841,145 @@ mod tests {
         assert_eq!(gate.active_locks().len(), 2);
         gate.release_for_agent("alice");
         assert!(gate.active_locks().is_empty());
+    }
+
+    #[test]
+    fn symbol_locks_allow_disjoint_functions_in_same_file() {
+        let gate = WriteGate::new();
+        let file = PathBuf::from("src/blink_dom.rs");
+        gate.acquire_symbol(
+            file.clone(),
+            "compute_box_width".to_string(),
+            Some("border-box layout".to_string()),
+            "agent-0".to_string(),
+            None,
+        )
+        .unwrap();
+        // Distinct symbol in the exact same file succeeds without false collision!
+        assert!(gate
+            .acquire_symbol(
+                file,
+                "serialize_dom_node".to_string(),
+                Some("json serializer".to_string()),
+                "agent-1".to_string(),
+                None,
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn symbol_locks_block_same_function_collision() {
+        let gate = WriteGate::new();
+        let file = PathBuf::from("src/blink_dom.rs");
+        gate.acquire_symbol(
+            file.clone(),
+            "compute_box_width".to_string(),
+            Some("border-box".to_string()),
+            "agent-0".to_string(),
+            None,
+        )
+        .unwrap();
+        let err = gate
+            .acquire_symbol(
+                file,
+                "compute_box_width".to_string(),
+                Some("content-box".to_string()),
+                "agent-1".to_string(),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ConflictKind::DirectLine);
+        assert_eq!(err.existing_lock.agent_id, "agent-0");
+    }
+
+    #[test]
+    fn reserve_intent_injects_peer_contract_before_stream() {
+        let gate = WriteGate::new();
+        let file = PathBuf::from("src/blink_dom.rs");
+        assert!(matches!(
+            gate.reserve_intent(
+                file.clone(),
+                (1, 10),
+                Some("compute_box_width".to_string()),
+                "rewrite to CSS border-box".to_string(),
+                "agent-0".to_string(),
+                None,
+            ),
+            IntentReservation::Acquired
+        ));
+        match gate.reserve_intent(
+            file,
+            (1, 10),
+            Some("compute_box_width".to_string()),
+            "rewrite to saturating content-box".to_string(),
+            "agent-1".to_string(),
+            None,
+        ) {
+            IntentReservation::ConflictGuidance {
+                conflict,
+                prompt_injection,
+            } => {
+                assert_eq!(conflict.kind, ConflictKind::DirectLine);
+                assert!(prompt_injection.contains("agent-0"));
+                assert!(prompt_injection.contains("rewrite to CSS border-box"));
+                assert!(prompt_injection.contains("compute_box_width"));
+            }
+            IntentReservation::Acquired => panic!("expected ConflictGuidance"),
+        }
+    }
+
+    #[test]
+    fn stream_sniffer_aborts_mid_stream_on_colliding_symbol() {
+        let gate = WriteGate::new();
+        let file = PathBuf::from("src/blink_dom.rs");
+        gate.acquire_symbol(
+            file.clone(),
+            "compute_box_width".to_string(),
+            Some("border-box".to_string()),
+            "agent-0".to_string(),
+            None,
+        )
+        .unwrap();
+
+        let mut sniffer = gate.stream_sniffer("agent-1".to_string(), file, None);
+        assert!(sniffer
+            .feed("pub fn unrelated_helper(x: i32) -> i32 {\n")
+            .is_none());
+        let abort = sniffer
+            .feed("    x + 1\n}\npub fn compute_box_width(w: i32) -> i32 {\n")
+            .expect("must abort mid-stream on colliding symbol");
+        assert_eq!(abort.detected_symbol.as_deref(), Some("compute_box_width"));
+        assert_eq!(abort.conflict.kind, ConflictKind::DirectLine);
+        assert_eq!(abort.conflict.existing_lock.agent_id, "agent-0");
+    }
+
+    #[test]
+    fn stream_sniffer_aborts_mid_stream_on_semantic_callee_coupling() {
+        let gate = WriteGate::new();
+        let temp = TempDir::new().unwrap();
+        let mut sm = SiteMap::open(temp.path(), 0).unwrap();
+        let caller = PathBuf::from("src/gpu_compositor.rs");
+        let callee = PathBuf::from("src/mojo_ipc.rs");
+        sm.put_file_snapshot(
+            "src/gpu_compositor.rs",
+            &[VcTriple {
+                subject_hash: path_identity_hash(&caller),
+                predicate_id: 2,
+                object_hash: path_identity_hash(&callee),
+            }],
+        )
+        .unwrap();
+
+        gate.acquire(caller, (1, 15), "agent-2".to_string(), Some(&sm))
+            .unwrap();
+        let mut sniffer = gate.stream_sniffer("agent-3".to_string(), callee, Some(&sm));
+        let abort = sniffer
+            .feed("pub fn encode_frame_header(ch: u32, len: u32, flags: u16) -> u64 {\n")
+            .expect("must abort mid-stream on semantic caller/callee conflict");
+        assert_eq!(abort.conflict.kind, ConflictKind::Semantic);
+        assert_eq!(
+            abort.detected_symbol.as_deref(),
+            Some("encode_frame_header")
+        );
     }
 }
