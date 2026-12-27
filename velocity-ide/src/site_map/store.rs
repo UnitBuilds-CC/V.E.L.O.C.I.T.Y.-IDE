@@ -1092,12 +1092,17 @@ impl SiteMap {
     }
 
     fn compute_index_root<'a>(entries: impl IntoIterator<Item = &'a SiteMapEntry>) -> u64 {
-        let mut hashes: Vec<u64> = entries.into_iter().map(|e| e.hash).collect();
-        hashes.sort_unstable();
+        let mut leaves: Vec<(u64, &str)> = entries
+            .into_iter()
+            .map(|e| (e.hash, e.file_sha.as_str()))
+            .collect();
+        leaves.sort_unstable();
         let mut h = Sha256::new();
         h.update(b"IDX");
-        for hash in hashes {
+        for (hash, file_sha) in leaves {
             h.update(hash.to_le_bytes());
+            h.update((file_sha.len() as u64).to_le_bytes());
+            h.update(file_sha.as_bytes());
         }
         let d = h.finalize();
         u64::from_le_bytes(d[..8].try_into().unwrap())
@@ -1687,6 +1692,30 @@ mod tests {
         let root1 = SiteMap::compute_index_root(vec![&e1]);
         let root2 = SiteMap::compute_index_root(vec![&e2]);
         assert_ne!(root1, root2);
+    }
+
+    #[test]
+    fn compute_index_root_changes_when_file_sha_changes_for_same_key() {
+        let e1 = SiteMapEntry {
+            kind: EntryKind::Snapshot,
+            hash: 42,
+            file: "snapshots/000000000000002a.json".into(),
+            file_sha: "sha_content_v1".into(),
+            size: 100,
+        };
+        let e2 = SiteMapEntry {
+            kind: EntryKind::Snapshot,
+            hash: 42,
+            file: "snapshots/000000000000002a.json".into(),
+            file_sha: "sha_content_v2".into(),
+            size: 100,
+        };
+        let root1 = SiteMap::compute_index_root(vec![&e1]);
+        let root2 = SiteMap::compute_index_root(vec![&e2]);
+        assert_ne!(
+            root1, root2,
+            "Merkle root must change when content digest (file_sha) changes for the same key"
+        );
     }
 
     // ── extract_triples_recursive ───────────────────────────────────────────

@@ -103,10 +103,24 @@ impl Drop for TempGateDir {
     }
 }
 
+fn is_rustc_summary_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.starts_with("warning:")
+        && (trimmed.ends_with("warning emitted") || trimmed.ends_with("warnings emitted"))
+    {
+        return true;
+    }
+    trimmed.starts_with("error: aborting due to ")
+        || trimmed.starts_with("error: could not compile ")
+}
+
 fn parse_compiler_lines(combined: &str) -> (Vec<String>, Vec<String>) {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
     for line in combined.lines() {
+        if is_rustc_summary_line(line) {
+            continue;
+        }
         if line.starts_with("error[") || line.starts_with("error:") {
             errors.push(line.to_string());
         } else if line.starts_with("warning:") || line.starts_with("warning[") {
@@ -1027,5 +1041,22 @@ mod tests {
         );
         assert!(!report.errors.is_empty());
         assert!(report.summary.contains("unreachable"));
+    }
+
+    #[test]
+    fn parse_compiler_lines_ignores_rustc_summary_lines() {
+        let sample = "\
+warning: unused import: `std::sync::Arc`
+warning: function `main` is never used
+warning: `crate_x` (lib) generated 2 warnings
+warning: 2 warnings emitted
+error[E0308]: mismatched types
+error: aborting due to 1 previous error; 2 warnings emitted
+error: could not compile `crate_x` (lib) due to 1 previous error
+";
+        let (errors, warnings) = parse_compiler_lines(sample);
+        assert_eq!(errors.len(), 1, "errors: {errors:?}");
+        assert_eq!(warnings.len(), 3, "warnings: {warnings:?}");
+        assert!(warnings.iter().all(|w| !w.ends_with("warnings emitted")));
     }
 }

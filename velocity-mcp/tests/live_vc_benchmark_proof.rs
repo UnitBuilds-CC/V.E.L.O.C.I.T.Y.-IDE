@@ -35,9 +35,7 @@ use velocity_mcp::automation::build_runner::{
 };
 use velocity_mcp::automation::swarm_scheduler::{BreakerAction, RejectionCircuitBreaker};
 use velocity_mcp::automation::symbol_patch::detect_truncated_output;
-use velocity_mcp::automation::{
-    ChangeAttributor, ConflictKind, MediatorArena, NodeId, Principal,
-};
+use velocity_mcp::automation::{ChangeAttributor, ConflictKind, MediatorArena, NodeId, Principal};
 
 #[derive(Debug, Clone, Copy, Serialize)]
 struct RamSample {
@@ -51,9 +49,7 @@ struct RamSample {
 
 #[cfg(windows)]
 fn sample_process_ram() -> RamSample {
-    use windows::Win32::System::ProcessStatus::{
-        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
-    };
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
     use windows::Win32::System::Threading::GetCurrentProcess;
 
     let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
@@ -235,8 +231,8 @@ fn load_provider_config() -> LiveProviderConfig {
             cfg_path.display()
         )
     });
-    let v: Value =
-        serde_json::from_str(raw.trim_start_matches('\u{feff}')).expect("invalid provider-settings.json");
+    let v: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+        .expect("invalid provider-settings.json");
 
     let cf_account_id = v["cloudflare"]["account_id"]
         .as_str()
@@ -328,13 +324,34 @@ fn extract_thinking_and_rust(text: &str) -> (String, String) {
     (thinking.chars().take(240).collect(), code)
 }
 
+fn extract_token_usage(v: &Value) -> (u64, u64) {
+    let usage = v
+        .get("result")
+        .and_then(|r| r.get("usage"))
+        .or_else(|| v.get("usage"));
+    let Some(u) = usage else {
+        return (0, 0);
+    };
+    let input = u
+        .get("prompt_tokens")
+        .or_else(|| u.get("input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output = u
+        .get("completion_tokens")
+        .or_else(|| u.get("output_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    (input, output)
+}
+
 fn call_cloudflare(
     account_id: &str,
     token: &str,
     model: &str,
     system_prompt: &str,
     user_prompt: &str,
-) -> Result<(String, u128), String> {
+) -> Result<(String, u128, u64, u64), String> {
     let url = format!("https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}");
     let body = json!({
         "messages": [
@@ -359,7 +376,8 @@ fn call_cloudflare(
         .as_str()
         .or_else(|| v["result"]["choices"][0]["message"]["content"].as_str())
         .ok_or_else(|| format!("cloudflare/{model} missing text response"))?;
-    Ok((content.to_string(), latency))
+    let (in_tok, out_tok) = extract_token_usage(&v);
+    Ok((content.to_string(), latency, in_tok, out_tok))
 }
 
 fn call_alibaba_compat(
@@ -368,7 +386,7 @@ fn call_alibaba_compat(
     model: &str,
     system_prompt: &str,
     user_prompt: &str,
-) -> Result<(String, u128), String> {
+) -> Result<(String, u128, u64, u64), String> {
     let url = format!("{base_url}/chat/completions");
     let body = json!({
         "model": model,
@@ -394,7 +412,8 @@ fn call_alibaba_compat(
     let content = v["choices"][0]["message"]["content"]
         .as_str()
         .ok_or_else(|| format!("alibaba/{model} missing text response"))?;
-    Ok((content.to_string(), latency))
+    let (in_tok, out_tok) = extract_token_usage(&v);
+    Ok((content.to_string(), latency, in_tok, out_tok))
 }
 
 struct LlmTracker {
@@ -419,7 +438,7 @@ fn call_live_llm(
     slot_hint: usize,
     system_prompt: &str,
     user_prompt: &str,
-) -> Result<(String, String, String, u128), String> {
+) -> Result<(String, String, String, u128, u64, u64), String> {
     tracker.total_calls.fetch_add(1, Ordering::SeqCst);
     let cur = tracker.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
     tracker.max_in_flight.fetch_max(cur, Ordering::SeqCst);
@@ -431,7 +450,7 @@ fn call_live_llm(
 
     let res = (|| {
         let mut errors = Vec::new();
-        let try_cf = |errs: &mut Vec<String>| -> Option<(String, String, String, u128)> {
+        let try_cf = |errs: &mut Vec<String>| -> Option<(String, String, String, u128, u64, u64)> {
             if let (Some(acct), Some(tok)) = (&cfg.cf_account_id, &cfg.cf_api_token) {
                 let models = if slot_hint.is_multiple_of(2) {
                     [
@@ -448,8 +467,15 @@ fn call_live_llm(
                 };
                 for model in models {
                     match call_cloudflare(acct, tok, model, system_prompt, user_prompt) {
-                        Ok((text, ms)) => {
-                            return Some((text, "cloudflare".to_string(), model.to_string(), ms));
+                        Ok((text, ms, in_tok, out_tok)) => {
+                            return Some((
+                                text,
+                                "cloudflare".to_string(),
+                                model.to_string(),
+                                ms,
+                                in_tok,
+                                out_tok,
+                            ));
                         }
                         Err(e) => errs.push(e),
                     }
@@ -457,13 +483,25 @@ fn call_live_llm(
             }
             None
         };
-        let try_ali = |errs: &mut Vec<String>| -> Option<(String, String, String, u128)> {
+        let try_ali = |errs: &mut Vec<String>| -> Option<(String, String, String, u128, u64, u64)> {
             if let Some(key) = &cfg.ali_key {
                 for model in [cfg.ali_model.as_str(), "qwen3.7-plus", "qwen3.6-flash"] {
-                    match call_alibaba_compat(&cfg.ali_base_url, key, model, system_prompt, user_prompt)
-                    {
-                        Ok((text, ms)) => {
-                            return Some((text, "alibaba".to_string(), model.to_string(), ms));
+                    match call_alibaba_compat(
+                        &cfg.ali_base_url,
+                        key,
+                        model,
+                        system_prompt,
+                        user_prompt,
+                    ) {
+                        Ok((text, ms, in_tok, out_tok)) => {
+                            return Some((
+                                text,
+                                "alibaba".to_string(),
+                                model.to_string(),
+                                ms,
+                                in_tok,
+                                out_tok,
+                            ));
                         }
                         Err(e) => errs.push(e),
                     }
@@ -494,7 +532,10 @@ fn call_live_llm(
                 return Ok(ok);
             }
         }
-        Err(format!("all live LLM providers failed: {}", errors.join(" | ")))
+        Err(format!(
+            "all live LLM providers failed: {}",
+            errors.join(" | ")
+        ))
     })();
 
     let after = tracker.in_flight.fetch_sub(1, Ordering::SeqCst) - 1;
@@ -606,8 +647,9 @@ fn run_chromium_subsystem_turns(
             )
         };
 
-        let (raw, prov, model, ms) = call_live_llm(cfg, tracker, lane_slot, sys, &prompt)
-            .unwrap_or_else(|e| panic!("{agent_id} turn {turn_num} live LLM failed: {e}"));
+        let (raw, prov, model, ms, in_tok, out_tok) =
+            call_live_llm(cfg, tracker, lane_slot, sys, &prompt)
+                .unwrap_or_else(|e| panic!("{agent_id} turn {turn_num} live LLM failed: {e}"));
         total_ms += ms;
         total_calls += 1;
         let (think, candidate) = extract_thinking_and_rust(&raw);
@@ -623,6 +665,8 @@ fn run_chromium_subsystem_turns(
         let mut cur_prov = prov.clone();
         let mut cur_model = model.clone();
         let mut cur_ms = ms;
+        let mut cur_in_tok = in_tok;
+        let mut cur_out_tok = out_tok;
         let mut turn_ms = ms;
         let mut last_err = String::new();
         let mut landed: Option<(String, bool)> = None;
@@ -645,7 +689,7 @@ fn run_chromium_subsystem_turns(
                     "Your Turn {turn_num} code for `{rel_str}` failed the compiler gate:\n{last_err}\nFix the error and return the complete valid Rust 2021 file inside ```rust ... ```.{trunc_hint}{extra}"
                 );
                 let escalated_slot = lane_slot ^ 1;
-                let (rawf, pf, mf, msf) =
+                let (rawf, pf, mf, msf, itf, otf) =
                     call_live_llm(cfg, tracker, escalated_slot, sys, &fix_prompt).unwrap_or_else(
                         |e| panic!("{agent_id} turn {turn_num} fix LLM failed: {e}"),
                     );
@@ -653,6 +697,8 @@ fn run_chromium_subsystem_turns(
                 turn_ms += msf;
                 total_calls += 1;
                 cur_ms = msf;
+                cur_in_tok = itf;
+                cur_out_tok = otf;
                 cur_prov = pf;
                 cur_model = mf;
                 cur_raw = rawf;
@@ -669,6 +715,10 @@ fn run_chromium_subsystem_turns(
                 r
             };
             let attempt_id = next_attempt_id.fetch_add(1, Ordering::Relaxed) + 1;
+            let cost_usd = router
+                .lock()
+                .map(|r| r.estimate_cost_usd(&cur_model, cur_in_tok, cur_out_tok))
+                .unwrap_or(0.0);
             match res {
                 Ok(lbl) => {
                     if let Ok(mut ledger) = attempt_ledger.lock() {
@@ -681,9 +731,9 @@ fn run_chromium_subsystem_turns(
                             provider: cur_prov.clone(),
                             model: cur_model.clone(),
                             latency_ms: cur_ms as u64,
-                            input_tokens: 0,
-                            output_tokens: 0,
-                            cost_usd: 0.0,
+                            input_tokens: cur_in_tok,
+                            output_tokens: cur_out_tok,
+                            cost_usd,
                             outcome: AttemptOutcome::Landed,
                             diagnostic: None,
                         });
@@ -703,9 +753,9 @@ fn run_chromium_subsystem_turns(
                             provider: cur_prov.clone(),
                             model: cur_model.clone(),
                             latency_ms: cur_ms as u64,
-                            input_tokens: 0,
-                            output_tokens: 0,
-                            cost_usd: 0.0,
+                            input_tokens: cur_in_tok,
+                            output_tokens: cur_out_tok,
+                            cost_usd,
                             outcome: AttemptOutcome::CompileRejected,
                             diagnostic: Some(diag_excerpt),
                         });
@@ -809,8 +859,9 @@ fn agent_think_and_synthesize(
     let mut last_err = String::new();
 
     for attempt in 1..=3 {
-        let (raw, provider, model, ms) = call_live_llm(cfg, tracker, slot_hint + attempt, sys, &prompt)
-            .unwrap_or_else(|e| panic!("Live agent LLM failed (zero mock fallback): {e}"));
+        let (raw, provider, model, ms, _, _) =
+            call_live_llm(cfg, tracker, slot_hint + attempt, sys, &prompt)
+                .unwrap_or_else(|e| panic!("Live agent LLM failed (zero mock fallback): {e}"));
         total_ms += ms;
         let (thinking, code) = extract_thinking_and_rust(&raw);
         if let Some((rs_path, rlib_path)) = compile_target {
@@ -866,8 +917,10 @@ fn mediate_and_verify_single_file(
     let mut last_err = String::new();
 
     for attempt in 1..=3 {
-        let (raw, provider, model, ms) = call_live_llm(cfg, tracker, 10 + attempt, sys, &prompt)
-            .unwrap_or_else(|e| panic!("Live mediation failed (refusing hardcoded fallback): {e}"));
+        let (raw, provider, model, ms, _, _) =
+            call_live_llm(cfg, tracker, 10 + attempt, sys, &prompt).unwrap_or_else(|e| {
+                panic!("Live mediation failed (refusing hardcoded fallback): {e}")
+            });
         let (_thinking, code) = extract_thinking_and_rust(&raw);
         fs::write(target_path, &code).expect("write mediated rust file");
         match rustc_compile_check(target_path, out_rlib) {
@@ -904,8 +957,9 @@ fn mediate_and_verify_paired_module(
     let mut prompt = base_prompt.to_string();
     let mut last_err = String::new();
     for attempt in 1..=3 {
-        let (raw, provider, model, ms) = call_live_llm(cfg, tracker, 20 + attempt, sys, &prompt)
-            .unwrap_or_else(|e| panic!("Live semantic mediation failed: {e}"));
+        let (raw, provider, model, ms, _, _) =
+            call_live_llm(cfg, tracker, 20 + attempt, sys, &prompt)
+                .unwrap_or_else(|e| panic!("Live semantic mediation failed: {e}"));
         let (_thinking, code) = extract_thinking_and_rust(&raw);
         fs::write(core_api_path, &code).expect("write mediated core_api.rs");
         match rustc_compile_check(&root_rs, out_rlib) {
@@ -991,7 +1045,9 @@ fn record_file_change(
         object_hash: hash_str(content),
     }];
     triples.extend_from_slice(extra_triples);
-    let root = sm.put_file_snapshot(rel_path, &triples).expect("put snapshot");
+    let root = sm
+        .put_file_snapshot(rel_path, &triples)
+        .expect("put snapshot");
 
     let principal = Principal::agent(
         NodeId::new(format!("bench-node-{task_id}")),
@@ -1745,7 +1801,7 @@ fn live_vc_ten_agent_concurrent_proof() {
                 target_file: "src/blink_dom_node.rs".to_string(),
                 provider_used: prov,
                 model_used: model,
-                llm_calls_made: attempts + med_attempts + c_att,
+                llm_calls_made: attempts + c_att,
                 llm_start_us: llm_s,
                 llm_end_us: llm_e.max(llm_e2),
                 llm_latency_ms: llm_ms + med_ms + cms,
@@ -1811,7 +1867,7 @@ fn live_vc_ten_agent_concurrent_proof() {
             let mut model = String::new();
             for att in 1..=3 {
                 attempts = att;
-                let (raw, pr, mo, ms) = call_live_llm(&cfg, &tracker, 2, sys, &p2)
+                let (raw, pr, mo, ms, _, _) = call_live_llm(&cfg, &tracker, 2, sys, &p2)
                     .expect("agent-2 live LLM");
                 llm_ms += ms;
                 prov = pr;
@@ -2193,7 +2249,7 @@ fn live_vc_ten_agent_concurrent_proof() {
                 target_file: "src/mojo_ipc.rs".to_string(),
                 provider_used: prov,
                 model_used: model,
-                llm_calls_made: attempts + med_attempts + c_att,
+                llm_calls_made: attempts + c_att,
                 llm_start_us: llm_s,
                 llm_end_us: llm_e.max(llm_e2),
                 llm_latency_ms: llm_ms + med_ms + cms,
@@ -2254,8 +2310,7 @@ fn live_vc_ten_agent_concurrent_proof() {
     final_resolver.save(&ws).expect("save conflict history");
     let conflict_stats = final_resolver.stats();
 
-    let oplog_store =
-        ChangeAttributor::open(&ws, Principal::agent(NodeId::local(), 0, None, None));
+    let oplog_store = ChangeAttributor::open(&ws, Principal::agent(NodeId::local(), 0, None, None));
     let oplog_total_ops = oplog_store.store().load().ops().len();
 
     let mut agent_windows = windows.lock().unwrap().clone();
@@ -2276,9 +2331,15 @@ fn live_vc_ten_agent_concurrent_proof() {
     let conflicts_resolved = proofs.lock().unwrap().clone();
     let tool_call_log = tool_log.lock().unwrap().clone();
 
-    assert_eq!(agent_windows.len(), 10, "all 10 live LLM agents must finish");
+    assert_eq!(
+        agent_windows.len(),
+        10,
+        "all 10 live LLM agents must finish"
+    );
     assert!(
-        agent_windows.iter().all(|w| w.llm_calls_made >= 10 && w.compiled_with_rustc),
+        agent_windows
+            .iter()
+            .all(|w| w.llm_calls_made >= 10 && w.compiled_with_rustc),
         "every single agent must make >= 10 real LLM calls and compile with rustc"
     );
     assert!(
