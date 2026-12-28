@@ -411,6 +411,116 @@ pub fn run_workspace_integration_gate(
     }
 }
 
+/// Default minimum byte ratio permitted when an LLM rewrites an existing file
+/// (`>= 256` bytes) before the anti-gutting gate rejects the edit.
+pub const DEFAULT_ANTI_GUTTING_BYTE_RATIO: f64 = 0.65;
+
+/// Structured result of [`check_anti_gutting_gate`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AntiGuttingVerdict {
+    pub passed: bool,
+    pub dropped_symbols: Vec<String>,
+    pub introduced_stubs: usize,
+    pub byte_ratio: f64,
+    pub reason: Option<String>,
+}
+
+fn extract_pub_rust_symbols(source: &str) -> Vec<String> {
+    let prefixes = [
+        "pub async fn ",
+        "pub fn ",
+        "pub struct ",
+        "pub enum ",
+        "pub trait ",
+        "pub type ",
+    ];
+    let mut out = Vec::new();
+    for line in source.lines() {
+        let trimmed = line.trim_start();
+        for prefix in prefixes {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                let ident: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !ident.is_empty() && !out.contains(&ident) {
+                    out.push(ident);
+                }
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn count_stub_macros(source: &str) -> usize {
+    source.matches("todo!(").count() + source.matches("unimplemented!(").count()
+}
+
+/// Production anti-gutting & stub-rejection gate.
+///
+/// Rejects candidate rewrites that silently delete public Rust declarations,
+/// introduce new `todo!()` / `unimplemented!()` stubs, or shrink an existing
+/// file (`>= 256` bytes) below `min_byte_ratio`.
+pub fn check_anti_gutting_gate(
+    previous: &str,
+    candidate: &str,
+    min_byte_ratio: f64,
+) -> AntiGuttingVerdict {
+    let prev_syms = extract_pub_rust_symbols(previous);
+    let cand_syms = extract_pub_rust_symbols(candidate);
+    let dropped_symbols: Vec<String> = prev_syms
+        .into_iter()
+        .filter(|sym| !cand_syms.contains(sym))
+        .collect();
+
+    let prev_stubs = count_stub_macros(previous);
+    let cand_stubs = count_stub_macros(candidate);
+    let introduced_stubs = cand_stubs.saturating_sub(prev_stubs);
+
+    let byte_ratio = if previous.is_empty() {
+        1.0
+    } else {
+        candidate.len() as f64 / previous.len() as f64
+    };
+
+    let mut reasons = Vec::new();
+    if !dropped_symbols.is_empty() {
+        reasons.push(format!(
+            "dropped public symbol(s): {}",
+            dropped_symbols.join(", ")
+        ));
+    }
+    if introduced_stubs > 0 {
+        reasons.push(format!(
+            "introduced {introduced_stubs} todo!()/unimplemented!() stub macro(s)"
+        ));
+    }
+    if previous.len() >= 256 && byte_ratio < min_byte_ratio {
+        reasons.push(format!(
+            "file shrank from {}B to {}B ({:.1}% < {:.1}% floor)",
+            previous.len(),
+            candidate.len(),
+            byte_ratio * 100.0,
+            min_byte_ratio * 100.0
+        ));
+    }
+
+    let passed = reasons.is_empty();
+    let reason = if passed {
+        None
+    } else {
+        Some(reasons.join("; "))
+    };
+    AntiGuttingVerdict {
+        passed,
+        dropped_symbols,
+        introduced_stubs,
+        byte_ratio,
+        reason,
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct BuildDiagnostics {
     pub timestamp_ms: u64,
@@ -1076,5 +1186,36 @@ error: could not compile `crate_x` (lib) due to 1 previous error
         assert_eq!(errors.len(), 1, "errors: {errors:?}");
         assert_eq!(warnings.len(), 3, "warnings: {warnings:?}");
         assert!(warnings.iter().all(|w| !w.ends_with("warnings emitted")));
+    }
+
+    #[test]
+    fn anti_gutting_gate_passes_valid_additive_edit() {
+        let prev = "pub struct Header { pub id: u64 }\npub fn parse(b: &[u8]) -> Header { Header { id: b.len() as u64 } }\n";
+        let cand = "pub struct Header { pub id: u64 }\npub fn parse(b: &[u8]) -> Header { Header { id: b.len() as u64 } }\npub fn valid(h: &Header) -> bool { h.id > 0 }\n";
+        let v = check_anti_gutting_gate(prev, cand, DEFAULT_ANTI_GUTTING_BYTE_RATIO);
+        assert!(v.passed, "expected pass, got {:?}", v.reason);
+        assert!(v.dropped_symbols.is_empty());
+        assert_eq!(v.introduced_stubs, 0);
+    }
+
+    #[test]
+    fn anti_gutting_gate_rejects_dropped_pub_symbol_and_todo_stub() {
+        let prev = "pub fn alpha() -> u32 { 1 }\npub fn beta() -> u32 { 2 }\n";
+        let cand = "pub fn alpha() -> u32 { todo!() }\n";
+        let v = check_anti_gutting_gate(prev, cand, DEFAULT_ANTI_GUTTING_BYTE_RATIO);
+        assert!(!v.passed);
+        assert_eq!(v.dropped_symbols, vec!["beta".to_string()]);
+        assert_eq!(v.introduced_stubs, 1);
+    }
+
+    #[test]
+    fn anti_gutting_gate_rejects_byte_floor_shrinkage() {
+        let body = "    let x = 1 + 2;\n".repeat(30);
+        let prev = format!("pub fn big() -> usize {{\n{body}    0\n}}\n");
+        let cand = "pub fn big() -> usize { 0 }\n";
+        let v = check_anti_gutting_gate(&prev, cand, DEFAULT_ANTI_GUTTING_BYTE_RATIO);
+        assert!(!v.passed);
+        assert!(v.byte_ratio < DEFAULT_ANTI_GUTTING_BYTE_RATIO);
+        assert!(v.reason.unwrap_or_default().contains("shrank"));
     }
 }

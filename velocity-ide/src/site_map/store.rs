@@ -96,8 +96,14 @@ pub struct SiteMap {
     base: PathBuf,
     /// Hot in-RAM index: hash → entry metadata.
     pub index: HashMap<u64, SiteMapEntry>,
-    /// Merkle root of the index (hash of all entry hashes, sorted).
+    /// Merkle root of the index (256-bucket incremental SHA-256 tree).
     root: u64,
+    /// Per-bucket SHA-256 roots (`bucket = (key & 0xFF) as usize`). Updating one
+    /// file snapshot only rehashes that bucket (~F/256 entries) and folds the
+    /// 256 fixed-size bucket digests instead of sorting & hashing the whole repo.
+    merkle_buckets: [[u8; 32]; 256],
+    /// Keys currently residing in each Merkle bucket.
+    bucket_keys: Vec<std::collections::HashSet<u64>>,
     /// Result of checking the root persisted on disk against the index read
     /// from it. A `Mutex` because [`SiteMap::flush`] runs on a shared handle
     /// and is the one thing that can retire a mismatch.
@@ -144,7 +150,8 @@ impl SiteMap {
         // Hashed from the map, not the parsed vector: `flush` persists
         // `index.values()`, so this is the root the claim on disk is supposed
         // to be the claim of, duplicate hashes included.
-        let root = Self::compute_index_root(index.values());
+        let (merkle_buckets, bucket_keys) = Self::build_merkle_buckets(&index);
+        let root = Self::fold_bucket_roots(&merkle_buckets);
         let root_check = if !index_path.exists() {
             IndexRootCheck::NoIndexOnDisk
         } else {
@@ -171,6 +178,8 @@ impl SiteMap {
             base: base_dir.to_path_buf(),
             index,
             root,
+            merkle_buckets,
+            bucket_keys,
             root_check: Mutex::new(root_check),
             weight_root: persisted_weight_root,
             kv_cache: HashMap::new(),
@@ -601,7 +610,7 @@ impl SiteMap {
             .lock()
             .unwrap()
             .insert(key, triples.to_vec());
-        self.recompute_root();
+        self.recompute_root_for_key(key);
         // Auto-invalidate the predicate index since triples have changed
         self.invalidate_predicate_index();
         Ok(key)
@@ -625,7 +634,7 @@ impl SiteMap {
                 let mut nodes = self.node_triples_cache.lock_safe();
                 nodes.retain(|node_hash, _| self.index.contains_key(node_hash));
             }
-            self.recompute_root();
+            self.recompute_root_for_key(key);
             // Auto-invalidate the predicate index since triples have changed
             self.invalidate_predicate_index();
             return Ok(true);
@@ -1079,8 +1088,97 @@ impl SiteMap {
 
     // ── Internal helpers ──────────────────────────────────────────────────────────
 
+    /// Return the 32-byte Merkle bucket digest containing `key`.
+    pub fn bucket_root(&self, key: u64) -> [u8; 32] {
+        self.merkle_buckets[Self::merkle_bucket_id(key)]
+    }
+
+    /// Optimistic compare-and-swap check against an expected index Merkle root.
+    /// Returns `Err((expected, actual))` if concurrent writes moved the root.
+    pub fn verify_expected_root(&self, expected_root: u64) -> std::result::Result<(), (u64, u64)> {
+        if self.root == expected_root {
+            Ok(())
+        } else {
+            Err((expected_root, self.root))
+        }
+    }
+
+    fn merkle_bucket_id(key: u64) -> usize {
+        (key & 0xFF) as usize
+    }
+
+    fn compute_bucket_root<'a>(
+        bucket_id: usize,
+        entries: impl IntoIterator<Item = &'a SiteMapEntry>,
+    ) -> [u8; 32] {
+        let mut leaves: Vec<(u64, &str)> = entries
+            .into_iter()
+            .map(|e| (e.hash, e.file_sha.as_str()))
+            .collect();
+        leaves.sort_unstable();
+        let mut h = Sha256::new();
+        h.update(b"BKT");
+        h.update([bucket_id as u8]);
+        for (hash, file_sha) in leaves {
+            h.update(hash.to_le_bytes());
+            h.update((file_sha.len() as u64).to_le_bytes());
+            h.update(file_sha.as_bytes());
+        }
+        h.finalize().into()
+    }
+
+    fn fold_bucket_roots(buckets: &[[u8; 32]; 256]) -> u64 {
+        let mut h = Sha256::new();
+        h.update(b"IDX2");
+        for b in buckets {
+            h.update(b);
+        }
+        let d = h.finalize();
+        u64::from_le_bytes(d[..8].try_into().unwrap())
+    }
+
+    fn build_merkle_buckets(
+        index: &HashMap<u64, SiteMapEntry>,
+    ) -> ([[u8; 32]; 256], Vec<std::collections::HashSet<u64>>) {
+        let mut bucket_keys: Vec<std::collections::HashSet<u64>> =
+            (0..256).map(|_| std::collections::HashSet::new()).collect();
+        let mut bucket_entries: Vec<Vec<&SiteMapEntry>> = (0..256).map(|_| Vec::new()).collect();
+        for (k, entry) in index {
+            let b = Self::merkle_bucket_id(*k);
+            bucket_keys[b].insert(*k);
+            bucket_entries[b].push(entry);
+        }
+        let mut roots = [[0u8; 32]; 256];
+        for (b, entries) in bucket_entries.into_iter().enumerate() {
+            roots[b] = Self::compute_bucket_root(b, entries);
+        }
+        (roots, bucket_keys)
+    }
+
+    fn recompute_root_for_key(&mut self, key: u64) {
+        let b = Self::merkle_bucket_id(key);
+        if self.index.contains_key(&key) {
+            self.bucket_keys[b].insert(key);
+        } else {
+            self.bucket_keys[b].remove(&key);
+        }
+        let bucket_root = Self::compute_bucket_root(
+            b,
+            self.bucket_keys[b].iter().filter_map(|k| self.index.get(k)),
+        );
+        self.merkle_buckets[b] = bucket_root;
+        self.root = Self::fold_bucket_roots(&self.merkle_buckets);
+        let mut check = self.root_check.lock_safe();
+        if !matches!(*check, IndexRootCheck::Mismatch { .. }) {
+            *check = IndexRootCheck::Unflushed;
+        }
+    }
+
     fn recompute_root(&mut self) {
-        self.root = Self::compute_index_root(self.index.values());
+        let (buckets, keys) = Self::build_merkle_buckets(&self.index);
+        self.merkle_buckets = buckets;
+        self.bucket_keys = keys;
+        self.root = Self::fold_bucket_roots(&self.merkle_buckets);
         // The on-disk claim now describes an older index than the one in RAM.
         // That is ordinary — `flush` cures it — so it is recorded, but it must
         // not *erase* a mismatch found at open: the entries that caused it are
@@ -1091,21 +1189,17 @@ impl SiteMap {
         }
     }
 
+    #[cfg(test)]
     fn compute_index_root<'a>(entries: impl IntoIterator<Item = &'a SiteMapEntry>) -> u64 {
-        let mut leaves: Vec<(u64, &str)> = entries
-            .into_iter()
-            .map(|e| (e.hash, e.file_sha.as_str()))
-            .collect();
-        leaves.sort_unstable();
-        let mut h = Sha256::new();
-        h.update(b"IDX");
-        for (hash, file_sha) in leaves {
-            h.update(hash.to_le_bytes());
-            h.update((file_sha.len() as u64).to_le_bytes());
-            h.update(file_sha.as_bytes());
+        let mut bucket_entries: Vec<Vec<&SiteMapEntry>> = (0..256).map(|_| Vec::new()).collect();
+        for e in entries {
+            bucket_entries[Self::merkle_bucket_id(e.hash)].push(e);
         }
-        let d = h.finalize();
-        u64::from_le_bytes(d[..8].try_into().unwrap())
+        let mut roots = [[0u8; 32]; 256];
+        for (b, bucket) in bucket_entries.into_iter().enumerate() {
+            roots[b] = Self::compute_bucket_root(b, bucket);
+        }
+        Self::fold_bucket_roots(&roots)
     }
 
     fn program_hash(&self, node_hash: u64) -> u64 {
@@ -1716,6 +1810,77 @@ mod tests {
             root1, root2,
             "Merkle root must change when content digest (file_sha) changes for the same key"
         );
+    }
+
+    #[test]
+    fn incremental_merkle_matches_full_recompute_across_puts_and_removes() {
+        let dir = temp_dir("incremental_merkle_50");
+        let _ = fs::remove_dir_all(&dir);
+        let mut sm = SiteMap::open(&dir, 0).unwrap();
+
+        for i in 0..50u64 {
+            let p = format!("src/mod_{i}.rs");
+            sm.put_file_snapshot(
+                &p,
+                &[VcTriple {
+                    subject_hash: i + 1,
+                    predicate_id: 2,
+                    object_hash: i + 100,
+                }],
+            )
+            .unwrap();
+            assert_eq!(sm.root(), SiteMap::compute_index_root(sm.index.values()));
+        }
+
+        // Update several existing snapshots (same key, new content digest).
+        for i in [0u64, 7, 23, 49] {
+            let p = format!("src/mod_{i}.rs");
+            let prev_root = sm.root();
+            let key = sm
+                .put_file_snapshot(
+                    &p,
+                    &[VcTriple {
+                        subject_hash: i + 1,
+                        predicate_id: 3,
+                        object_hash: i + 999,
+                    }],
+                )
+                .unwrap();
+            assert_ne!(sm.root(), prev_root);
+            assert_ne!(sm.bucket_root(key), [0u8; 32]);
+            assert_eq!(sm.root(), SiteMap::compute_index_root(sm.index.values()));
+        }
+
+        // Remove several snapshots.
+        for i in [3u64, 15, 42] {
+            let p = format!("src/mod_{i}.rs");
+            assert!(sm.remove_file_snapshot(&p).unwrap());
+            assert_eq!(sm.root(), SiteMap::compute_index_root(sm.index.values()));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_expected_root_detects_stale_cas() {
+        let dir = temp_dir("verify_expected_root_cas");
+        let _ = fs::remove_dir_all(&dir);
+        let mut sm = SiteMap::open(&dir, 0).unwrap();
+        let r0 = sm.root();
+        assert_eq!(sm.verify_expected_root(r0), Ok(()));
+
+        sm.put_file_snapshot(
+            "src/a.rs",
+            &[VcTriple {
+                subject_hash: 1,
+                predicate_id: 2,
+                object_hash: 2,
+            }],
+        )
+        .unwrap();
+        let r1 = sm.root();
+        assert_eq!(sm.verify_expected_root(r1), Ok(()));
+        assert_eq!(sm.verify_expected_root(r0), Err((r0, r1)));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     // ── extract_triples_recursive ───────────────────────────────────────────
