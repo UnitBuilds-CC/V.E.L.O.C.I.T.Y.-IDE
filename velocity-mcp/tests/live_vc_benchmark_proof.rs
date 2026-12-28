@@ -13,6 +13,7 @@
 
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -23,6 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 use velocity_ide::hash_str;
 use velocity_ide::site_map::{SiteMap, VcTriple};
+use velocity_mcp::agent::checkpoint::ScopedCheckpointStore;
 use velocity_mcp::agent::conflict_resolution::{
     ConflictResolver, Operation, OperationKind, Resolution, ResourceType,
 };
@@ -31,7 +33,11 @@ use velocity_mcp::automation::audit::{
     AttemptAuditLedger, AttemptOutcome, AttemptRecord, AttemptTelemetrySummary,
 };
 use velocity_mcp::automation::build_runner::{
-    run_workspace_integration_gate, IntegrationGateReport,
+    check_anti_gutting_gate as prod_anti_gutting_gate, run_workspace_integration_gate,
+    IntegrationGateReport, DEFAULT_ANTI_GUTTING_BYTE_RATIO,
+};
+use velocity_mcp::automation::domain_planner::{
+    plan_domains, DomainPlan, DomainSplitConfig, IndexedDomainFile,
 };
 use velocity_mcp::automation::swarm_scheduler::{BreakerAction, RejectionCircuitBreaker};
 use velocity_mcp::automation::symbol_patch::detect_truncated_output;
@@ -210,6 +216,7 @@ struct EvidenceReport {
     tool_call_log: Vec<ToolCallRecord>,
     workspace_integration_gate: IntegrationGateReport,
     attempt_ledger_summary: AttemptTelemetrySummary,
+    preflight_domain_plan: DomainPlan,
 }
 
 struct LiveProviderConfig {
@@ -328,6 +335,12 @@ fn extract_token_usage(v: &Value) -> (u64, u64) {
     let usage = v
         .get("result")
         .and_then(|r| r.get("usage"))
+        .or_else(|| {
+            v.get("result")
+                .and_then(|r| r.get("meta"))
+                .and_then(|m| m.get("usage"))
+        })
+        .or_else(|| v.get("meta").and_then(|m| m.get("usage")))
         .or_else(|| v.get("usage"));
     let Some(u) = usage else {
         return (0, 0);
@@ -358,7 +371,7 @@ fn call_cloudflare(
             { "role": "system", "content": system_prompt },
             { "role": "user", "content": user_prompt }
         ],
-        "max_tokens": 1100,
+        "max_tokens": 2400,
         "temperature": 0.15
     });
     let t0 = Instant::now();
@@ -394,7 +407,7 @@ fn call_alibaba_compat(
             { "role": "system", "content": system_prompt },
             { "role": "user", "content": user_prompt }
         ],
-        "max_tokens": 1100,
+        "max_tokens": 2400,
         "temperature": 0.15,
         "enable_thinking": false
     });
@@ -547,62 +560,6 @@ fn call_live_llm(
     res
 }
 
-fn extract_public_symbols(src: &str) -> Vec<String> {
-    let mut syms = Vec::new();
-    for line in src.lines() {
-        let trimmed = line.trim();
-        for kw in [
-            "pub struct ",
-            "pub enum ",
-            "pub trait ",
-            "pub fn ",
-            "pub async fn ",
-        ] {
-            if let Some(rest) = trimmed.strip_prefix(kw) {
-                let ident: String = rest
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect();
-                if !ident.is_empty() && !syms.contains(&ident) {
-                    syms.push(ident);
-                }
-            }
-        }
-    }
-    syms
-}
-
-/// Reject silent code-gutting on iterative self-fix turns: every previously
-/// verified `pub` item must be retained and the file cannot shrink below 65%
-/// of its previous verified byte length (for modules >= 200 bytes).
-fn check_anti_gutting_gate(prev_verified: &str, candidate: &str) -> Result<(), String> {
-    if prev_verified.is_empty() {
-        return Ok(());
-    }
-    let prev_syms = extract_public_symbols(prev_verified);
-    let cand_syms = extract_public_symbols(candidate);
-    let missing: Vec<String> = prev_syms
-        .into_iter()
-        .filter(|s| !cand_syms.contains(s))
-        .collect();
-    if !missing.is_empty() {
-        return Err(format!(
-            "anti-gutting gate rejected edit: missing previously verified public symbol(s): {}",
-            missing.join(", ")
-        ));
-    }
-    let min_bytes = (prev_verified.len() * 65) / 100;
-    if prev_verified.len() >= 200 && candidate.len() < min_bytes {
-        return Err(format!(
-            "anti-gutting gate rejected edit: candidate shrank from {}B to {}B (< 65% floor of {}B)",
-            prev_verified.len(),
-            candidate.len(),
-            min_bytes
-        ));
-    }
-    Ok(())
-}
-
 fn rustc_compile_check(crate_entry: &Path, out_rlib: &Path) -> Result<(), String> {
     let output = Command::new("rustc")
         .args(["--edition", "2021", "--crate-type", "lib"])
@@ -667,6 +624,7 @@ fn run_chromium_subsystem_turns(
     router: &Mutex<ProviderRouter>,
     attempt_ledger: &Mutex<AttemptAuditLedger>,
     next_attempt_id: &AtomicU64,
+    checkpoints: &ScopedCheckpointStore,
     t_global: Instant,
     slot_hint: usize,
     agent_id: &str,
@@ -677,7 +635,7 @@ fn run_chromium_subsystem_turns(
     subsystem_name: &str,
     turn_specs: &[(&str, &str)],
 ) -> (String, String, String, String, u128, u128, u128, usize) {
-    let sys = "You are an autonomous V.E.L.O.C.I.T.Y. Rust systems engineer porting Chromium subsystems to safe Rust 2021 (std only). Write a 1-sentence `<thinking>...</thinking>` plan, then output ONLY the complete, self-contained, warning-free Rust 2021 file inside a single ```rust ... ``` block. Preserve all previous public items while adding the requested feature.";
+    let sys = "You are an autonomous V.E.L.O.C.I.T.Y. Rust systems engineer porting Chromium subsystems to safe Rust 2021 (std only). Write a 1-sentence `<thinking>...</thinking>` plan, then output ONLY the complete, self-contained, warning-free Rust 2021 file inside a single ```rust ... ``` block. Preserve all previous public items while adding the requested feature. Produce zero compiler warnings (no unused imports, variables, or dead code).";
     let llm_start_us = t_global.elapsed().as_micros();
     let mut total_ms = 0u128;
     let mut total_calls = 0usize;
@@ -725,6 +683,13 @@ fn run_chromium_subsystem_turns(
         let mut cur_out_tok = out_tok;
         let mut turn_ms = ms;
         let mut last_err = String::new();
+        let turn_cp_id = checkpoints
+            .snapshot_files(
+                agent_id,
+                &format!("turn-{turn_num}-{step_tag}"),
+                std::slice::from_ref(&abs_rs.to_path_buf()),
+            )
+            .ok();
         let mut landed: Option<(String, bool)> = None;
         for fix_round in 0..=2 {
             if fix_round > 0 {
@@ -762,8 +727,26 @@ fn run_chromium_subsystem_turns(
                 cur_code = cf;
             }
             fs::write(abs_rs, &cur_code).expect("write turn candidate");
-            let res = if let Err(gut_err) = check_anti_gutting_gate(&verified_code, &cur_code) {
-                Err(gut_err)
+            let gut_err = if verified_code.is_empty() {
+                None
+            } else {
+                let verdict = prod_anti_gutting_gate(
+                    &verified_code,
+                    &cur_code,
+                    DEFAULT_ANTI_GUTTING_BYTE_RATIO,
+                );
+                if verdict.passed {
+                    None
+                } else {
+                    Some(
+                        verdict
+                            .reason
+                            .unwrap_or_else(|| "anti-gutting gate rejected edit".to_string()),
+                    )
+                }
+            };
+            let res = if let Some(err) = gut_err {
+                Err(format!("anti-gutting gate rejected edit: {err}"))
             } else if is_final {
                 rustc_test_check(abs_rs, abs_test_bin)
                     .map(|n| format!("rustc --test PASS ({n} tests executed)"))
@@ -826,6 +809,9 @@ fn run_chromium_subsystem_turns(
         last_model = cur_model.clone();
         match landed {
             Some((lbl, fixed)) => {
+                if let Some(cp_id) = turn_cp_id {
+                    checkpoints.discard(cp_id);
+                }
                 breaker.record_landed(agent_id);
                 if let Ok(mut r) = router.lock() {
                     r.record_compile_outcome(&cur_model, true);
@@ -850,7 +836,26 @@ fn run_chromium_subsystem_turns(
                     !verified_code.is_empty(),
                     "{agent_id} turn 1 never compiled even after self-correction:\n{last_err}"
                 );
-                fs::write(abs_rs, &verified_code).expect("restore last verified");
+                if let Some(cp_id) = turn_cp_id {
+                    match checkpoints.restore(cp_id) {
+                        Ok(n) => {
+                            push_tool_call(
+                                tool_log,
+                                t_global,
+                                agent_id,
+                                "checkpoint.restore",
+                                rel_str,
+                                "ok",
+                                format!("restored {n} file(s) from scoped checkpoint #{cp_id}"),
+                            );
+                        }
+                        Err(_) => {
+                            fs::write(abs_rs, &verified_code).expect("restore last verified");
+                        }
+                    }
+                } else {
+                    fs::write(abs_rs, &verified_code).expect("restore last verified");
+                }
                 push_tool_call(
                     tool_log,
                     t_global,
@@ -1260,6 +1265,7 @@ impl Drop for DoneGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_file_change(
     ws_root: &Path,
     rel_path: &str,
@@ -1267,6 +1273,7 @@ fn record_file_change(
     task_id: u64,
     intent: &str,
     sm_mutex: &Mutex<SiteMap>,
+    attributors: &mut HashMap<u64, ChangeAttributor>,
     extra_triples: &[VcTriple],
 ) -> u64 {
     let mut sm = sm_mutex.lock().unwrap();
@@ -1281,13 +1288,15 @@ fn record_file_change(
         .put_file_snapshot(rel_path, &triples)
         .expect("put snapshot");
 
-    let principal = Principal::agent(
-        NodeId::new(format!("bench-node-{task_id}")),
-        task_id,
-        Some("engineer".to_string()),
-        Some("live-vc-10x-llm".to_string()),
-    );
-    let mut attr = ChangeAttributor::open(ws_root, principal);
+    let attr = attributors.entry(task_id).or_insert_with(|| {
+        let principal = Principal::agent(
+            NodeId::new(format!("bench-node-{task_id}")),
+            task_id,
+            Some("engineer".to_string()),
+            Some("live-vc-10x-llm".to_string()),
+        );
+        ChangeAttributor::open(ws_root, principal)
+    });
     let digest = ChangeAttributor::digest_of_content(content);
     let _ = attr.record_with_site_map(&sm, rel_path, &digest, intent);
     root
@@ -1322,7 +1331,9 @@ fn live_vc_ten_agent_concurrent_proof() {
     let attempt_ledger: Arc<Mutex<AttemptAuditLedger>> =
         Arc::new(Mutex::new(AttemptAuditLedger::new()));
     let next_attempt_id = Arc::new(AtomicU64::new(0));
-    let oplog_lock = Arc::new(Mutex::new(()));
+    let checkpoints = Arc::new(ScopedCheckpointStore::new(&ws));
+    let oplog_lock: Arc<Mutex<HashMap<u64, ChangeAttributor>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let t_global = Instant::now();
 
     let shared_calc_init = "pub fn compute_box_width(content_w: i32, padding: i32, border: i32) -> i32 {\n    content_w + padding * 2 + border * 2\n}\n";
@@ -1416,7 +1427,7 @@ fn live_vc_ten_agent_concurrent_proof() {
         format!("{s_prov}/{s_model} ({s_llm_ms}ms, rustc=PASS)"),
     );
     let merkle_root_after_1_agent = {
-        let _g = oplog_lock.lock().unwrap();
+        let mut g = oplog_lock.lock().unwrap();
         record_file_change(
             &ws,
             "src/sla_uptime.rs",
@@ -1424,6 +1435,7 @@ fn live_vc_ten_agent_concurrent_proof() {
             99,
             &format!("LLM single-agent: {s_think}"),
             &sm,
+            &mut g,
             &[],
         )
     };
@@ -1461,6 +1473,55 @@ fn live_vc_ten_agent_concurrent_proof() {
     // Reset LLM concurrency counters for the 10-agent fan-out measurement window
     llm_tracker.in_flight.store(0, Ordering::SeqCst);
     llm_tracker.max_in_flight.store(0, Ordering::SeqCst);
+
+    // ── Phase 0: Preflight Domain Decomposition & Contract Detection ─────────
+    let preflight_files: Vec<IndexedDomainFile> = vec![
+        ("src/blink_css.rs", &[][..]),
+        ("src/blink_dom_node.rs", &[]),
+        ("src/blink_dom_tree.rs", &[]),
+        ("src/blink_layout.rs", &[]),
+        ("src/gpu_compositor.rs", &["src/mojo_ipc.rs"][..]),
+        ("src/gpu_raster.rs", &[]),
+        ("src/mojo_ipc.rs", &[]),
+        ("src/mojo_router.rs", &[]),
+        ("src/net_http2.rs", &[]),
+        ("src/net_tls_record.rs", &[]),
+        ("src/sandbox_policy.rs", &[]),
+        ("src/v8_bytecode.rs", &[]),
+        ("src/v8_lexer.rs", &[]),
+    ]
+    .into_iter()
+    .map(|(p, imps)| IndexedDomainFile {
+        path: p.to_string(),
+        bytes: 8_000,
+        imports: imps.iter().map(|s| (*s).to_string()).collect(),
+        language: None,
+        role: None,
+    })
+    .collect();
+    let preflight_domain_plan = plan_domains(&preflight_files, &DomainSplitConfig::default());
+    assert!(
+        preflight_domain_plan
+            .contract_files
+            .contains(&"src/mojo_ipc.rs".to_string()),
+        "preflight domain planner must promote src/mojo_ipc.rs as a Wave-0 cross-leaf contract"
+    );
+    push_tool_call(
+        &tool_log,
+        t_global,
+        "orchestrator",
+        "domain_planner.plan",
+        "workspace",
+        "ok",
+        format!(
+            "tier={:?} leaves={} wave0_contracts={} waves={} rec_agents={}",
+            preflight_domain_plan.tier,
+            preflight_domain_plan.leaves.len(),
+            preflight_domain_plan.contract_files.len(),
+            preflight_domain_plan.waves.len(),
+            preflight_domain_plan.recommended_agents
+        ),
+    );
 
     // ── Phase C: 10 Concurrent Live LLM Agents (Barrier-Synchronized) ────────
     let stop_sampler = Arc::new(AtomicBool::new(false));
@@ -1549,6 +1610,7 @@ fn live_vc_ten_agent_concurrent_proof() {
         let provider_router = provider_router.clone();
         let attempt_ledger = attempt_ledger.clone();
         let next_attempt_id = next_attempt_id.clone();
+        let checkpoints = checkpoints.clone();
         let oplog_lock = oplog_lock.clone();
         let barrier = barrier.clone();
         let in_flight = in_flight.clone();
@@ -1601,6 +1663,7 @@ fn live_vc_ten_agent_concurrent_proof() {
                     &provider_router,
                     &attempt_ledger,
                     &next_attempt_id,
+                    &checkpoints,
                     t_global,
                     id as usize,
                     &agent_id,
@@ -1613,8 +1676,8 @@ fn live_vc_ten_agent_concurrent_proof() {
                 );
 
             let root = {
-                let _g = oplog_lock.lock().unwrap();
-                record_file_change(&ws, &rel_str, &code, id, &think, &sm, &[])
+                let mut g = oplog_lock.lock().unwrap();
+                record_file_change(&ws, &rel_str, &code, id, &think, &sm, &mut g, &[])
             };
             push_tool_call(
                 &tool_log,
@@ -1669,6 +1732,7 @@ fn live_vc_ten_agent_concurrent_proof() {
         let provider_router = provider_router.clone();
         let attempt_ledger = attempt_ledger.clone();
         let next_attempt_id = next_attempt_id.clone();
+        let checkpoints = checkpoints.clone();
         let oplog_lock = oplog_lock.clone();
         let barrier = barrier.clone();
         let c1_lock_held = c1_lock_held.clone();
@@ -1764,6 +1828,7 @@ fn live_vc_ten_agent_concurrent_proof() {
                 &provider_router,
                 &attempt_ledger,
                 &next_attempt_id,
+                &checkpoints,
                 t_global,
                 0,
                 "agent-0",
@@ -1775,7 +1840,7 @@ fn live_vc_ten_agent_concurrent_proof() {
                 &a0_turns,
             );
             {
-                let _g = oplog_lock.lock().unwrap();
+                let mut g = oplog_lock.lock().unwrap();
                 record_file_change(
                     &ws,
                     "src/blink_dom_tree.rs",
@@ -1783,6 +1848,7 @@ fn live_vc_ten_agent_concurrent_proof() {
                     0,
                     "post-mediation 9-turn Blink DOM tree port",
                     &sm,
+                    &mut g,
                     &[],
                 );
             }
@@ -1827,6 +1893,7 @@ fn live_vc_ten_agent_concurrent_proof() {
         let provider_router = provider_router.clone();
         let attempt_ledger = attempt_ledger.clone();
         let next_attempt_id = next_attempt_id.clone();
+        let checkpoints = checkpoints.clone();
         let oplog_lock = oplog_lock.clone();
         let barrier = barrier.clone();
         let c1_lock_held = c1_lock_held.clone();
@@ -1940,7 +2007,7 @@ fn live_vc_ten_agent_concurrent_proof() {
                 );
 
             let root_after = {
-                let _g = oplog_lock.lock().unwrap();
+                let mut g = oplog_lock.lock().unwrap();
                 record_file_change(
                     &ws,
                     "src/blink_dom_node.rs",
@@ -1948,6 +2015,7 @@ fn live_vc_ten_agent_concurrent_proof() {
                     1,
                     "live 3-party LLM mediated DirectLine logic reconciliation (BoxSizing enum)",
                     &sm,
+                    &mut g,
                     &[],
                 )
             };
@@ -1995,6 +2063,7 @@ fn live_vc_ten_agent_concurrent_proof() {
                 &provider_router,
                 &attempt_ledger,
                 &next_attempt_id,
+                &checkpoints,
                 t_global,
                 1,
                 "agent-1",
@@ -2006,7 +2075,7 @@ fn live_vc_ten_agent_concurrent_proof() {
                 &a1_turns,
             );
             {
-                let _g = oplog_lock.lock().unwrap();
+                let mut g = oplog_lock.lock().unwrap();
                 record_file_change(
                     &ws,
                     "src/blink_layout.rs",
@@ -2014,6 +2083,7 @@ fn live_vc_ten_agent_concurrent_proof() {
                     1,
                     "post-mediation 8-turn Blink Layout port",
                     &sm,
+                    &mut g,
                     &[],
                 );
             }
@@ -2084,6 +2154,7 @@ fn live_vc_ten_agent_concurrent_proof() {
         let provider_router = provider_router.clone();
         let attempt_ledger = attempt_ledger.clone();
         let next_attempt_id = next_attempt_id.clone();
+        let checkpoints = checkpoints.clone();
         let oplog_lock = oplog_lock.clone();
         let barrier = barrier.clone();
         let c2_lock_held = c2_lock_held.clone();
@@ -2238,6 +2309,7 @@ fn live_vc_ten_agent_concurrent_proof() {
                 &provider_router,
                 &attempt_ledger,
                 &next_attempt_id,
+                &checkpoints,
                 t_global,
                 2,
                 "agent-2",
@@ -2249,7 +2321,7 @@ fn live_vc_ten_agent_concurrent_proof() {
                 &a2_turns,
             );
             {
-                let _g = oplog_lock.lock().unwrap();
+                let mut g = oplog_lock.lock().unwrap();
                 record_file_change(
                     &ws,
                     "src/gpu_raster.rs",
@@ -2257,6 +2329,7 @@ fn live_vc_ten_agent_concurrent_proof() {
                     2,
                     "post-semantic-mediation 9-turn GPU Rasterizer port",
                     &sm,
+                    &mut g,
                     &[],
                 );
             }
@@ -2301,6 +2374,7 @@ fn live_vc_ten_agent_concurrent_proof() {
         let provider_router = provider_router.clone();
         let attempt_ledger = attempt_ledger.clone();
         let next_attempt_id = next_attempt_id.clone();
+        let checkpoints = checkpoints.clone();
         let oplog_lock = oplog_lock.clone();
         let barrier = barrier.clone();
         let c2_lock_held = c2_lock_held.clone();
@@ -2420,7 +2494,7 @@ fn live_vc_ten_agent_concurrent_proof() {
                 );
 
             let root_after = {
-                let _g = oplog_lock.lock().unwrap();
+                let mut g = oplog_lock.lock().unwrap();
                 record_file_change(
                     &ws,
                     "src/gpu_compositor.rs",
@@ -2428,6 +2502,7 @@ fn live_vc_ten_agent_concurrent_proof() {
                     2,
                     "live LLM GPU compositor caller committed",
                     &sm,
+                    &mut g,
                     &[VcTriple {
                         subject_hash: hash_str("src/gpu_compositor.rs"),
                         predicate_id: 2,
@@ -2441,6 +2516,7 @@ fn live_vc_ten_agent_concurrent_proof() {
                     3,
                     "live 3-party LLM mediated Mojo IPC semantic reconciliation",
                     &sm,
+                    &mut g,
                     &[],
                 )
             };
@@ -2488,6 +2564,7 @@ fn live_vc_ten_agent_concurrent_proof() {
                 &provider_router,
                 &attempt_ledger,
                 &next_attempt_id,
+                &checkpoints,
                 t_global,
                 3,
                 "agent-3",
@@ -2499,7 +2576,7 @@ fn live_vc_ten_agent_concurrent_proof() {
                 &a3_turns,
             );
             {
-                let _g = oplog_lock.lock().unwrap();
+                let mut g = oplog_lock.lock().unwrap();
                 record_file_change(
                     &ws,
                     "src/mojo_router.rs",
@@ -2507,6 +2584,7 @@ fn live_vc_ten_agent_concurrent_proof() {
                     3,
                     "post-semantic-mediation 8-turn Mojo Router port",
                     &sm,
+                    &mut g,
                     &[],
                 );
             }
@@ -2710,6 +2788,7 @@ fn live_vc_ten_agent_concurrent_proof() {
         tool_call_log,
         workspace_integration_gate,
         attempt_ledger_summary,
+        preflight_domain_plan,
     };
 
     assert_eq!(
@@ -2742,7 +2821,8 @@ fn live_vc_ten_agent_concurrent_proof() {
          SiteMap verify:       checked={}/{} valid={} corrupt={} missing={}\n\
          OpLog ops:            {} | Conflicts: {} total / {} unresolved | Tool calls: {}\n\
          Integration gate:     {} ({})\n\
-         Attempt ledger:       {} total / {} retries | P50={}ms P95={}ms MAX={}ms",
+         Attempt ledger:       {} total / {} retries | P50={}ms P95={}ms MAX={}ms\n\
+         Preflight domains:    tier={:?} leaves={} wave0_contracts={} waves={} rec_agents={}",
         report.build_profile,
         report.total_live_llm_calls,
         report.max_concurrent_llm_calls_in_flight,
@@ -2782,5 +2862,10 @@ fn live_vc_ten_agent_concurrent_proof() {
         report.attempt_ledger_summary.p50_latency_ms,
         report.attempt_ledger_summary.p95_latency_ms,
         report.attempt_ledger_summary.max_latency_ms,
+        report.preflight_domain_plan.tier,
+        report.preflight_domain_plan.leaves.len(),
+        report.preflight_domain_plan.contract_files.len(),
+        report.preflight_domain_plan.waves.len(),
+        report.preflight_domain_plan.recommended_agents,
     );
 }
