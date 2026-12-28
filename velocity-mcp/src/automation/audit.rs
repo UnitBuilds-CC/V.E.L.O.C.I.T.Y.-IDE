@@ -24,6 +24,9 @@ use super::oplog::{Op, OpSet};
 use super::principal::OpId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 
 /// Outcome classification for a single LLM / compiler-gate attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +80,7 @@ pub struct AttemptTelemetrySummary {
 #[derive(Debug, Clone, Default)]
 pub struct AttemptAuditLedger {
     records: Vec<AttemptRecord>,
+    sink_path: Option<PathBuf>,
 }
 
 impl AttemptAuditLedger {
@@ -84,8 +88,72 @@ impl AttemptAuditLedger {
         Self::default()
     }
 
+    /// Create a ledger that streams every recorded [`AttemptRecord`] atomically
+    /// as a single JSONL line to `path` so crashes or OOMs never lose receipts.
+    pub fn with_jsonl_sink(path: PathBuf) -> Self {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        Self {
+            records: Vec::new(),
+            sink_path: Some(path),
+        }
+    }
+
     pub fn record(&mut self, record: AttemptRecord) {
+        if let Some(ref path) = self.sink_path {
+            match serde_json::to_string(&record) {
+                Ok(mut line) => {
+                    line.push('\n');
+                    match OpenOptions::new().create(true).append(true).open(path) {
+                        Ok(mut file) => {
+                            if let Err(e) = file.write_all(line.as_bytes()) {
+                                log::warn!(
+                                    "audit: failed to append attempt record to {}: {e}",
+                                    path.display()
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "audit: failed to open JSONL sink {}: {e}",
+                                path.display()
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::warn!("audit: failed to serialize attempt record: {e}");
+                }
+            }
+        }
         self.records.push(record);
+    }
+
+    /// Reload a streamed JSONL audit ledger from `path`, preserving `path` as
+    /// the active sink for subsequent records.
+    pub fn load_jsonl(path: &Path) -> Result<Self, String> {
+        let file = fs::File::open(path)
+            .map_err(|e| format!("failed to open audit JSONL {}: {e}", path.display()))?;
+        let reader = BufReader::new(file);
+        let mut records = Vec::new();
+        for (idx, line) in reader.lines().enumerate() {
+            let line = line
+                .map_err(|e| format!("failed to read audit JSONL line {}: {e}", idx + 1))?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let rec: AttemptRecord = serde_json::from_str(trimmed)
+                .map_err(|e| format!("invalid audit JSONL line {}: {e}", idx + 1))?;
+            records.push(rec);
+        }
+        Ok(Self {
+            records,
+            sink_path: Some(path.to_path_buf()),
+        })
     }
 
     pub fn records(&self) -> &[AttemptRecord] {
@@ -465,5 +533,26 @@ mod tests {
             summary.per_agent_final_status.get("agent-3"),
             Some(&AttemptOutcome::Landed)
         );
+    }
+
+    #[test]
+    fn jsonl_sink_streams_and_reloads_with_exact_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit").join("attempts.jsonl");
+        let mut ledger = AttemptAuditLedger::with_jsonl_sink(path.clone());
+        let records = vec![
+            make_attempt(1, "agent-0", 0, 0, 1200, 300, 150, 0.001, AttemptOutcome::Landed),
+            make_attempt(2, "agent-1", 0, 0, 1500, 320, 180, 0.001, AttemptOutcome::CompileRejected),
+            make_attempt(3, "agent-1", 0, 1, 1700, 340, 210, 0.002, AttemptOutcome::Landed),
+            make_attempt(4, "agent-2", 1, 0, 900, 250, 120, 0.001, AttemptOutcome::Landed),
+            make_attempt(5, "agent-3", 1, 0, 2100, 410, 260, 0.002, AttemptOutcome::ProviderError),
+        ];
+        for r in &records {
+            ledger.record(r.clone());
+        }
+
+        let reloaded = AttemptAuditLedger::load_jsonl(&path).expect("reload jsonl ledger");
+        assert_eq!(reloaded.records(), ledger.records());
+        assert_eq!(reloaded.summarize(), ledger.summarize());
     }
 }

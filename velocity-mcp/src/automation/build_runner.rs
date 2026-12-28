@@ -83,6 +83,52 @@ pub fn sample_current_process_memory() -> ProcessTreeMemory {
 }
 
 static GATE_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ATOMIC_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Atomically write `contents` to `path` via a unique sibling temp file and
+/// rename, preventing partial reads and transient sharing violations under
+/// high multi-agent concurrency. Always cleans up its temp file on failure.
+pub fn write_file_atomic(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.vel_tmp_{}_{}", std::process::id(), seq));
+
+    if let Err(e) = std::fs::write(&tmp_path, contents) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    let mut last_err = None;
+    for attempt in 0..16u32 {
+        match std::fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let retryable = matches!(
+                    e.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                );
+                last_err = Some(e);
+                if !retryable || attempt == 15 {
+                    break;
+                }
+                std::thread::yield_now();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(&tmp_path);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IntegrationGateReport {
@@ -1217,5 +1263,49 @@ error: could not compile `crate_x` (lib) due to 1 previous error
         assert!(!v.passed);
         assert!(v.byte_ratio < DEFAULT_ANTI_GUTTING_BYTE_RATIO);
         assert!(v.reason.unwrap_or_default().contains("shrank"));
+    }
+
+    #[test]
+    fn write_file_atomic_never_exposes_partial_bytes_under_16_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("shared.rs");
+        let sentinel = "BEGIN:0000:0000:".to_string() + &"X".repeat(2048) + ":END";
+        write_file_atomic(&target, sentinel.as_bytes()).unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
+        let mut handles = Vec::new();
+        for tid in 0..16usize {
+            let b = barrier.clone();
+            let path = target.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for iter in 0..20usize {
+                    let payload = format!("BEGIN:{tid:04}:{iter:04}:{}", "X".repeat(2048)) + ":END";
+                    let _ = write_file_atomic(&path, payload.as_bytes());
+                    if let Ok(read) = std::fs::read_to_string(&path) {
+                        assert!(
+                            read.starts_with("BEGIN:")
+                                && read.ends_with(":END")
+                                && read.len() == payload.len(),
+                            "observed partial/corrupt atomic read (len={})",
+                            read.len()
+                        );
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".vel_tmp_"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "found leftover temp files: {leftovers:?}"
+        );
     }
 }

@@ -29,8 +29,9 @@ pub use audit::{
     AttemptTelemetrySummary,
 };
 pub use build_runner::{
-    read_latest_diagnostics, run_cargo_check, run_self_check, run_workspace_integration_gate,
-    spawn_build_watcher, BuildDiagnostics, IntegrationGateReport,
+    check_anti_gutting_gate, read_latest_diagnostics, run_cargo_check, run_self_check,
+    run_workspace_integration_gate, spawn_build_watcher, write_file_atomic, AntiGuttingVerdict,
+    BuildDiagnostics, IntegrationGateReport, DEFAULT_ANTI_GUTTING_BYTE_RATIO,
 };
 pub use change_attribution::{Attribution, ChangeAttributor};
 pub use coordinator::WorkspaceCoordinator;

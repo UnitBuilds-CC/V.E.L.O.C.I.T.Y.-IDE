@@ -35,11 +35,47 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::{LazyLock, RwLock};
+use std::time::{Duration, Instant, SystemTime};
+
+struct CachedHooks {
+    sig: Option<(SystemTime, u64)>,
+    rules: Vec<HookRule>,
+}
+
+static HOOKS_CACHE: LazyLock<RwLock<HashMap<PathBuf, CachedHooks>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+thread_local! {
+    /// Per-thread counter of actual `hooks.json` disk reads performed by
+    /// [`load_hooks`] (cache hits leave this unchanged). Thread-local so
+    /// parallel tests never interfere with each other.
+    static HOOKS_DISK_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn file_sig(path: &Path) -> Option<(SystemTime, u64)> {
+    fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok().map(|t| (t, m.len())))
+}
+
+/// Number of `hooks.json` disk reads performed by the calling thread.
+pub fn hooks_disk_reads() -> u64 {
+    HOOKS_DISK_READS.with(|c| c.get())
+}
+
+/// Explicitly evict the cached hooks entry for `workspace_root`.
+pub fn invalidate_hooks_cache(workspace_root: &Path) {
+    let path = workspace_root.join(".velocity").join("hooks.json");
+    if let Ok(mut cache) = HOOKS_CACHE.write() {
+        cache.remove(&path);
+    }
+}
 
 /// The dispatch boundaries at which a hook may run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,22 +130,48 @@ pub fn matches_tool(pattern: &str, tool: &str) -> bool {
     false
 }
 
-/// Load hook rules from `<workspace>/.velocity/hooks.json`. Missing or
-/// malformed files yield no rules (with a warning) — a broken hooks file
-/// must never lock the dispatch pipeline.
+/// Load hook rules from `<workspace>/.velocity/hooks.json`, served from a
+/// process-wide RAM cache validated by `(mtime, len)` so hot-path tool
+/// dispatches do zero disk reads or JSON parsing while edits and deletions
+/// still take effect immediately. Missing or malformed files yield no rules
+/// (with a warning) — a broken hooks file must never lock the dispatch pipeline.
 pub fn load_hooks(workspace_root: &Path) -> Vec<HookRule> {
     let path = workspace_root.join(".velocity").join("hooks.json");
-    let raw = match fs::read_to_string(&path) {
-        Ok(r) => r,
-        Err(_) => return Vec::new(),
-    };
-    match serde_json::from_str::<Vec<HookRule>>(&raw) {
-        Ok(rules) => rules,
-        Err(err) => {
-            log::warn!("hooks: ignoring malformed {}: {}", path.display(), err);
-            Vec::new()
+    let sig = file_sig(&path);
+
+    if let Ok(cache) = HOOKS_CACHE.read() {
+        if let Some(entry) = cache.get(&path) {
+            if entry.sig == sig {
+                return entry.rules.clone();
+            }
         }
     }
+
+    HOOKS_DISK_READS.with(|c| c.set(c.get() + 1));
+    let rules = match sig {
+        None => Vec::new(),
+        Some(_) => match fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str::<Vec<HookRule>>(&raw) {
+                Ok(rules) => rules,
+                Err(err) => {
+                    log::warn!("hooks: ignoring malformed {}: {}", path.display(), err);
+                    Vec::new()
+                }
+            },
+            Err(_) => Vec::new(),
+        },
+    };
+
+    if let Ok(mut cache) = HOOKS_CACHE.write() {
+        cache.insert(
+            path,
+            CachedHooks {
+                sig,
+                rules: rules.clone(),
+            },
+        );
+    }
+    rules
 }
 
 /// Result of running one rule.
@@ -385,5 +447,38 @@ mod tests {
         let veto = run_pre_tool_hooks(dir.path(), "write_file", &json!({}));
         assert!(veto.is_some(), "timed-out pre hook must fail closed");
         assert!(veto.unwrap().contains("timed out"));
+    }
+
+    #[test]
+    fn load_hooks_caches_in_ram_and_invalidates_on_change_or_delete() {
+        let dir = TempDir::new().unwrap();
+        write_hooks(
+            dir.path(),
+            &[json!({ "event": "pre_tool_use", "matcher": "write_file", "command": "exit 0" })],
+        );
+
+        let before = hooks_disk_reads();
+        for _ in 0..50 {
+            let rules = load_hooks(dir.path());
+            assert_eq!(rules.len(), 1);
+            assert_eq!(rules[0].matcher, "write_file");
+        }
+        assert_eq!(hooks_disk_reads() - before, 1, "expected exactly 1 disk read across 50 loads");
+
+        // Update hooks.json with a distinct matcher/length -> must reload immediately.
+        write_hooks(
+            dir.path(),
+            &[json!({ "event": "pre_tool_use", "matcher": "browser_navigate_url", "command": "exit 0" })],
+        );
+        let updated = load_hooks(dir.path());
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].matcher, "browser_navigate_url");
+        assert_eq!(hooks_disk_reads() - before, 2);
+
+        // Delete hooks.json -> must immediately yield empty rules.
+        let path = dir.path().join(".velocity").join("hooks.json");
+        fs::remove_file(&path).unwrap();
+        assert!(load_hooks(dir.path()).is_empty());
+        invalidate_hooks_cache(dir.path());
     }
 }
