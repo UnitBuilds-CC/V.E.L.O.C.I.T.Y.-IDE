@@ -2462,6 +2462,25 @@ pub fn check_wave_rust_integration(output_root: &Path) -> Option<IntegrationGate
 /// wave of 193 sectors where one takes ten minutes does not leave seven threads
 /// idle waiting for it.
 ///
+/// Lane key for wave-level circuit breaking: groups sectors by their top-level
+/// path segment so repeated failures in one broken subsystem do not halt
+/// unrelated lanes across a large wave.
+fn wave_lane_key(sector_id: &str) -> &str {
+    let first = sector_id.split('/').next().unwrap_or(sector_id);
+    if first.is_empty() {
+        "wave"
+    } else {
+        first
+    }
+}
+
+/// Wave-wide failure-ratio guard: trips only once at least 3 sectors have
+/// failed AND failures exceed 25% of the pending wave, avoiding premature
+/// halts on isolated failures in 100- or 1,000-sector waves.
+fn should_halt_wave(failed_count: usize, total_pending: usize) -> bool {
+    failed_count >= 3 && (failed_count as f64 / total_pending.max(1) as f64) > 0.25
+}
+
 /// Returns `(completed, failed, interrupted, notes)`. The three counts are kept
 /// apart because they mean different things to whoever reads the report and
 /// different things to the next run: only `failed` consumes a retry, and only
@@ -2479,12 +2498,13 @@ fn run_wave(
     shared: &Shared,
 ) -> (usize, usize, usize, Vec<String>) {
     use std::collections::VecDeque;
+    let total_pending = pending.len().max(1);
     let queue: Mutex<VecDeque<String>> = Mutex::new(pending.into_iter().collect());
     let done = AtomicUsize::new(0);
     let failed = AtomicUsize::new(0);
     let interrupted = AtomicUsize::new(0);
     let notes: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let wave_breaker = Mutex::new(RejectionCircuitBreaker::new(3));
+    let lane_breaker = Mutex::new(RejectionCircuitBreaker::new(2));
     let workers = parallelism.max(1);
 
     std::thread::scope(|scope| {
@@ -2525,29 +2545,35 @@ fn run_wave(
                             SectorOutcome::Done => {
                                 p.mark_done(&id);
                                 done.fetch_add(1, Ordering::SeqCst);
-                                wave_breaker
+                                lane_breaker
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .record_landed("wave");
+                                    .record_landed(wave_lane_key(&id));
                             }
                             SectorOutcome::Failed => {
                                 let err_msg = sector_notes.last().cloned().unwrap_or_default();
                                 p.mark_failed(&id, err_msg.clone());
-                                failed.fetch_add(1, Ordering::SeqCst);
-                                let action = wave_breaker
+                                let failed_now = failed.fetch_add(1, Ordering::SeqCst) + 1;
+                                let lane = wave_lane_key(&id);
+                                let action = lane_breaker
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .record_rejected("wave", &err_msg);
+                                    .record_rejected(lane, &err_msg);
                                 if let BreakerAction::TripAndReplan {
                                     consecutive_rejections,
                                     ..
                                 } = action
                                 {
+                                    notes.lock().unwrap_or_else(|e| e.into_inner()).push(format!(
+                                        "[lane-breaker:{lane}] tripped after {consecutive_rejections} consecutive failures in lane '{lane}'"
+                                    ));
+                                }
+                                if should_halt_wave(failed_now, total_pending) {
                                     shared.halt(format!(
-                                        "wave circuit breaker tripped after {consecutive_rejections} consecutive sector failures"
+                                        "wave failure-ratio guard tripped ({failed_now}/{total_pending} sectors failed)"
                                     ));
                                     notes.lock().unwrap_or_else(|e| e.into_inner()).push(format!(
-                                        "[wave-breaker] halted after {consecutive_rejections} consecutive sector failures"
+                                        "[wave-guard] halted after {failed_now}/{total_pending} sector failures (>25%)"
                                     ));
                                 }
                             }
@@ -6015,5 +6041,22 @@ mod tests {
         let bad_report = check_wave_rust_integration(tmp.path()).expect("should check .rs files");
         assert!(!bad_report.success);
         assert!(!bad_report.errors.is_empty());
+    }
+
+    #[test]
+    fn wave_lane_key_and_failure_ratio_guard_scale_safely() {
+        assert_eq!(wave_lane_key("net/http/h2.rs"), "net");
+        assert_eq!(wave_lane_key("root_file"), "root_file");
+        assert_eq!(wave_lane_key(""), "wave");
+        assert_eq!(wave_lane_key("/leading"), "wave");
+
+        // 3 isolated failures in a 100-sector wave must NOT halt the wave.
+        assert!(!should_halt_wave(3, 100));
+        assert!(!should_halt_wave(25, 100));
+        assert!(should_halt_wave(26, 100));
+        // Small wave with >=3 and >25% failures still halts.
+        assert!(should_halt_wave(3, 8));
+        // Fewer than 3 failures never halts even if ratio is high.
+        assert!(!should_halt_wave(2, 4));
     }
 }

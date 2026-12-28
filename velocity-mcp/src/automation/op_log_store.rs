@@ -23,7 +23,7 @@
 
 use crate::automation::oplog::{materialize, MaterializedState, Op, OpSet};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// A durable, append-only op-log persisted as JSONL under
@@ -113,6 +113,79 @@ impl OpLogStore {
             }
         }
         set
+    }
+
+    /// Read only complete (`\n`-terminated) ops appended strictly after `offset`.
+    ///
+    /// Returns `(new_ops, new_offset, truncated_or_rotated)`. When the file is
+    /// shorter than `offset` (e.g. rotated or truncated), reads from byte 0 and
+    /// sets `truncated_or_rotated = true`. A trailing partial line without `\n`
+    /// is left unread so the next poll picks it up once the writer finishes.
+    pub fn load_since_offset(&self, offset: u64) -> (Vec<Op>, u64, bool) {
+        let path = self.ops_path();
+        if !path.exists() {
+            return (Vec::new(), 0, offset > 0);
+        }
+        let mut file = match fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                log::warn!("op_log_store: cannot open {}: {e}", path.display());
+                return (Vec::new(), offset, false);
+            }
+        };
+        let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let (start, truncated) = if file_len < offset {
+            (0, true)
+        } else {
+            (offset, false)
+        };
+        if start == file_len {
+            return (Vec::new(), start, truncated);
+        }
+        if let Err(e) = file.seek(SeekFrom::Start(start)) {
+            log::warn!(
+                "op_log_store: failed to seek {} to {start}: {e}",
+                path.display()
+            );
+            return (Vec::new(), offset, false);
+        }
+
+        let mut reader = BufReader::new(file);
+        let mut buf = String::new();
+        let mut cursor = start;
+        let mut ops = Vec::new();
+        loop {
+            buf.clear();
+            let bytes_read = match reader.read_line(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => {
+                    log::warn!(
+                        "op_log_store: stopping tail read of {} at byte {cursor}: {e}",
+                        path.display()
+                    );
+                    break;
+                }
+            };
+            // Do not advance past an incomplete trailing write lacking '\n'.
+            if !buf.ends_with('\n') {
+                break;
+            }
+            cursor += bytes_read as u64;
+            let trimmed = buf.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<Op>(trimmed) {
+                Ok(op) => ops.push(op),
+                Err(e) => {
+                    log::warn!(
+                        "op_log_store: skipping malformed line at byte {cursor}: {e}"
+                    );
+                }
+            }
+        }
+        (ops, cursor, truncated)
     }
 
     /// Load and fold in one step — the derived view of the durable log.
@@ -282,5 +355,65 @@ mod tests {
         }
         // A Text op is inert for the triple set (byte merge is D1).
         assert!(store.materialize().live_triples.is_empty());
+    }
+
+    #[test]
+    fn load_since_offset_reads_only_new_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+        store.append(&add_op("n1", 1, 10)).unwrap();
+        store.append(&add_op("n1", 2, 20)).unwrap();
+
+        let (batch1, off1, truncated1) = store.load_since_offset(0);
+        assert!(!truncated1);
+        assert_eq!(batch1.len(), 2);
+        assert!(off1 > 0);
+
+        let (empty, off_same, truncated_same) = store.load_since_offset(off1);
+        assert!(!truncated_same);
+        assert!(empty.is_empty());
+        assert_eq!(off_same, off1);
+
+        store.append(&add_op("n2", 3, 30)).unwrap();
+        let (batch2, off2, truncated2) = store.load_since_offset(off1);
+        assert!(!truncated2);
+        assert_eq!(batch2.len(), 1);
+        assert!(off2 > off1);
+        assert_eq!(batch2[0].op_id.node.0, "n2");
+    }
+
+    #[test]
+    fn load_since_offset_handles_truncation_and_partial_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+        store.append(&add_op("n1", 1, 10)).unwrap();
+        store.append(&add_op("n1", 2, 20)).unwrap();
+
+        let (_, off1, _) = store.load_since_offset(0);
+        assert!(off1 > 0);
+
+        // Truncate/rewrite with a single shorter op -> must signal rotation & read from 0.
+        let replacement = add_op("n9", 9, 90);
+        let line = format!("{}\n", serde_json::to_string(&replacement).unwrap());
+        fs::write(store.ops_path(), &line).unwrap();
+        let (reloaded, off_reloaded, truncated) = store.load_since_offset(off1);
+        assert!(truncated);
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].op_id.node.0, "n9");
+        assert_eq!(off_reloaded, line.len() as u64);
+
+        // Append a partial trailing line without '\n' -> cursor must not advance over it.
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(store.ops_path())
+            .unwrap();
+        f.write_all(b"{\"partial\":true").unwrap();
+        drop(f);
+
+        let (partial_batch, off_after_partial, truncated_partial) =
+            store.load_since_offset(off_reloaded);
+        assert!(!truncated_partial);
+        assert!(partial_batch.is_empty());
+        assert_eq!(off_after_partial, off_reloaded);
     }
 }

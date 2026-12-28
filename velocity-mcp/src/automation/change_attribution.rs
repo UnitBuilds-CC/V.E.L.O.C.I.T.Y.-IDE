@@ -57,8 +57,10 @@ pub struct ChangeAttributor {
     principal: Principal,
     clock: VectorClock,
     /// `(path, digest)` pairs already present in the durable trail. Refreshed
-    /// from the log on every record so cross-producer echoes dedupe correctly.
+    /// from the log incrementally on every record so cross-producer echoes dedupe correctly.
     seen: HashSet<(String, String)>,
+    /// Byte offset already consumed in `ops.jsonl` for O(delta) tail refreshes.
+    last_offset: u64,
 }
 
 impl ChangeAttributor {
@@ -73,6 +75,7 @@ impl ChangeAttributor {
             principal,
             clock: VectorClock::new(),
             seen: HashSet::new(),
+            last_offset: 0,
         };
         attributor.refresh_from_log();
         attributor
@@ -166,12 +169,14 @@ impl ChangeAttributor {
         Some(Attribution { op, reflagged })
     }
 
-    /// Re-read the durable log to refresh the dedupe set and advance the clock to
-    /// strictly above any `op_id` already recorded for our node.
+    /// Tail the durable log incrementally to refresh the dedupe set and advance
+    /// the clock to strictly above any `op_id` already recorded for our node.
     fn refresh_from_log(&mut self) {
-        let existing = self.store.load();
-        self.seen.clear();
-        for op in existing.ops() {
+        let (new_ops, new_offset, rotated) = self.store.load_since_offset(self.last_offset);
+        if rotated {
+            self.seen.clear();
+        }
+        for op in new_ops {
             // Fold every observed causal history into our clock; merging is the
             // component-wise max, so our node counter continues from the highest
             // value already in the log (never reusing an op_id).
@@ -181,6 +186,7 @@ impl ChangeAttributor {
                     .insert((path.to_string_lossy().into_owned(), digest.clone()));
             }
         }
+        self.last_offset = new_offset;
     }
 }
 
@@ -358,5 +364,33 @@ mod tests {
         attributor.record("a.rs", "sha:1", "edit");
         assert!(attributor.store().materialize().live_triples.is_empty());
         assert_eq!(attributor.store().load().ops().len(), 1);
+    }
+
+    #[test]
+    fn incremental_tail_dedupes_across_producers_and_handles_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = ChangeAttributor::open_human(dir.path(), "alice");
+        let mut b = ChangeAttributor::open(
+            dir.path(),
+            Principal::agent(NodeId::new("agent-1"), 7, None, None),
+        );
+
+        assert!(a.record("src/a.rs", "sha:111", "alice edit").is_some());
+        assert!(b.last_offset == 0);
+        // `b` must incrementally tail `a`'s write and dedupe it.
+        assert!(b.record("src/a.rs", "sha:111", "echo").is_none());
+        assert!(b.last_offset > 0);
+        // A distinct edit by `b` succeeds and `a` subsequently dedupes it.
+        assert!(b.record("src/b.rs", "sha:222", "agent edit").is_some());
+        assert!(a.record("src/b.rs", "sha:222", "echo").is_none());
+        // `b` hasn't tailed its own append yet until the next refresh.
+        assert!(a.last_offset > b.last_offset);
+        assert!(b.record("src/b.rs", "sha:222", "self echo").is_none());
+        assert_eq!(a.last_offset, b.last_offset);
+
+        // Truncating the op-log clears the seen set and resets offset cleanly.
+        std::fs::write(a.store().ops_path(), "").unwrap();
+        assert!(a.record("src/a.rs", "sha:111", "after truncate").is_some());
+        assert_eq!(a.store().load().ops().len(), 1);
     }
 }

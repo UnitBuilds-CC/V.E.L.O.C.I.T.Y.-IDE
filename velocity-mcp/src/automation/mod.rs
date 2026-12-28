@@ -2,6 +2,7 @@ pub mod audit;
 pub mod build_runner;
 pub mod change_attribution;
 pub mod coordinator;
+pub mod domain_planner;
 pub mod formatter;
 pub mod governor;
 pub mod instruction_registry;
@@ -33,6 +34,10 @@ pub use build_runner::{
 };
 pub use change_attribution::{Attribution, ChangeAttributor};
 pub use coordinator::WorkspaceCoordinator;
+pub use domain_planner::{
+    plan_domains, CapacityTier, DomainLeaf, DomainPlan, DomainRole, DomainSplitConfig,
+    IndexedDomainFile,
+};
 pub use governor::{team_resource, Governor, WORKSPACE_RESOURCE};
 pub use instruction_registry::{AgentTaskKind, DecompositionStyle, InstructionRegistry};
 pub use mediator::MediatorArena;
