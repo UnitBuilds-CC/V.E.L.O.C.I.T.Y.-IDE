@@ -16,8 +16,13 @@ use crate::safety::SafeMutex;
 use crossbeam_channel::{Receiver, Sender};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Default ring-buffer capacity for [`CoordinationBus`] broadcasts so slow
+/// consumers never cause unbounded heap growth at 1,000 concurrent agents.
+pub const DEFAULT_BUS_CAPACITY: usize = 4096;
 
 /// A message broadcast to all agents on the coordination bus.
 #[derive(Debug, Clone)]
@@ -70,36 +75,55 @@ pub struct CoordinationBus {
     state: Arc<Mutex<BusState>>,
     tx: Sender<AgentBroadcast>,
     rx: Receiver<AgentBroadcast>,
+    dropped_broadcasts: Arc<AtomicU64>,
 }
 
 impl CoordinationBus {
     /// Create a new coordination bus with its own private write gate.
     pub fn new() -> Self {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        Self {
-            gate: Arc::new(WriteGate::new()),
-            state: Arc::new(Mutex::new(BusState::default())),
-            tx,
-            rx,
-        }
+        Self::with_capacity(Arc::new(WriteGate::new()), DEFAULT_BUS_CAPACITY)
     }
 
     /// Create a coordination bus whose file claims share the given gate instance.
     /// This is how the executor thread is pointed at the app's one arena, so a chat
     /// agent's claim and an orchestrator scope lock consult the *same* table (D5).
     pub fn with_gate(gate: Arc<WriteGate>) -> Self {
-        let (tx, rx) = crossbeam_channel::unbounded();
+        Self::with_capacity(gate, DEFAULT_BUS_CAPACITY)
+    }
+
+    /// Create a coordination bus with a custom bounded ring-buffer capacity.
+    pub fn with_capacity(gate: Arc<WriteGate>, capacity: usize) -> Self {
+        let (tx, rx) = crossbeam_channel::bounded(capacity.max(1));
         Self {
             gate,
             state: Arc::new(Mutex::new(BusState::default())),
             tx,
             rx,
+            dropped_broadcasts: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    /// Broadcast a message to all agents.
+    /// Total number of older broadcasts evicted because the bounded ring buffer was full.
+    pub fn dropped_broadcasts(&self) -> u64 {
+        self.dropped_broadcasts.load(Ordering::Relaxed)
+    }
+
+    /// Broadcast a message without ever blocking: when full, evicts the oldest
+    /// buffered entry so recent coordination signals are preserved and memory
+    /// stays strictly bounded.
     pub fn broadcast(&self, msg: AgentBroadcast) {
-        let _ = self.tx.send(msg);
+        match self.tx.try_send(msg) {
+            Ok(()) => {}
+            Err(crossbeam_channel::TrySendError::Full(m)) => {
+                if self.rx.try_recv().is_ok() {
+                    self.dropped_broadcasts.fetch_add(1, Ordering::Relaxed);
+                }
+                if self.tx.try_send(m).is_err() {
+                    self.dropped_broadcasts.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {}
+        }
     }
 
     /// Try to receive a broadcast message (non-blocking).
@@ -424,5 +448,32 @@ mod tests {
         assert!(mediator
             .acquire_lock(file.to_path_buf(), (1, 5), "task-9".to_string(), &sm)
             .is_ok());
+    }
+
+    #[test]
+    fn bounded_bus_drops_oldest_without_blocking_and_tracks_drops() {
+        use crate::automation::write_gate::WriteGate;
+        use std::sync::Arc;
+
+        let bus = CoordinationBus::with_capacity(Arc::new(WriteGate::new()), 64);
+        for i in 0..500u32 {
+            bus.broadcast(AgentBroadcast::AgentFinished {
+                agent_id: format!("agent-{i}"),
+                summary: format!("done-{i}"),
+            });
+        }
+        assert_eq!(bus.dropped_broadcasts(), 436);
+        let drained = bus.drain();
+        assert_eq!(drained.len(), 64);
+        match (&drained[0], &drained[63]) {
+            (
+                AgentBroadcast::AgentFinished { agent_id: first, .. },
+                AgentBroadcast::AgentFinished { agent_id: last, .. },
+            ) => {
+                assert_eq!(first, "agent-436");
+                assert_eq!(last, "agent-499");
+            }
+            _ => panic!("expected AgentFinished broadcasts"),
+        }
     }
 }

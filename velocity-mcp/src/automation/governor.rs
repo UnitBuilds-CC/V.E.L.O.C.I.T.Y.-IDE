@@ -39,6 +39,7 @@ use crate::editor::company_org::{
 use crate::editor::expert_team::slugify;
 use crate::registry::event_store::EventOutcome;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// The canonical resource id for in-repo work (write-gate checks, spec §6
 /// chokepoint 4). Grants against it are what admit file edits in a governed
@@ -55,6 +56,10 @@ pub fn team_resource(team_id: &str) -> String {
 pub struct Governor {
     workspace: PathBuf,
     org: Option<CompanyOrg>,
+    /// Cached causal clock and byte offset in `ops.jsonl` so repeated RBAC
+    /// denials tail only newly appended records in O(delta) instead of
+    /// reloading the entire op-log on every denial.
+    clock_state: Mutex<(VectorClock, u64)>,
 }
 
 impl Governor {
@@ -63,6 +68,7 @@ impl Governor {
         Self {
             workspace: workspace.to_path_buf(),
             org: load_company_org(workspace),
+            clock_state: Mutex::new((VectorClock::new(), 0)),
         }
     }
 
@@ -71,6 +77,7 @@ impl Governor {
         Self {
             workspace: workspace.to_path_buf(),
             org,
+            clock_state: Mutex::new((VectorClock::new(), 0)),
         }
     }
 
@@ -216,10 +223,10 @@ impl Governor {
         }
     }
 
-    /// Append a denial op to the durable trail. The clock is re-derived from
-    /// the log itself (same durable-refresh pattern as `ChangeAttributor`), so
-    /// a Governor never mints a colliding `op_id` with any other producer on
-    /// this node, present or future.
+    /// Append a denial op to the durable trail using an incremental tail-offset
+    /// reader so repeated denials stay O(delta) instead of reloading the entire
+    /// op-log on every refusal, while never minting colliding `op_id`s across
+    /// producers sharing a workspace.
     fn record_denial(
         &self,
         principal: &Principal,
@@ -228,14 +235,16 @@ impl Governor {
         reason: &str,
     ) {
         let store = OpLogStore::open(&self.workspace);
-        let mut clock = VectorClock::new();
-        for op in store.load().ops() {
+        let mut state = self.clock_state.lock().unwrap_or_else(|e| e.into_inner());
+        let (ref mut clock, ref mut last_offset) = *state;
+        let (new_ops, new_offset, _rotated) = store.load_since_offset(*last_offset);
+        for op in new_ops {
             clock.merge(&op.clock);
         }
         let counter = clock.increment(&principal.node_id);
         let op = Op {
             op_id: OpId::new(principal.node_id.clone(), counter),
-            clock,
+            clock: clock.clone(),
             principal: principal.clone(),
             causal_deps: Vec::new(),
             intent: format!(
@@ -251,6 +260,7 @@ impl Governor {
         if let Err(e) = store.append(&op) {
             log::warn!("governor: failed to append denial op: {e}");
         }
+        *last_offset = new_offset;
     }
 }
 
@@ -573,5 +583,32 @@ mod tests {
         let g = ungoverned(dir.path());
         let nobody = Principal::human(NodeId::local(), "whoever", None);
         assert!(g.require_write(&nobody).is_ok());
+    }
+
+    #[test]
+    fn repeated_denials_tail_incrementally_with_monotonic_unique_op_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let g1 = Governor::with_org(dir.path(), Some(test_governed_org()));
+        let g2 = Governor::with_org(dir.path(), Some(test_governed_org()));
+        let bob = g1.principal_for_human("bob", NodeId::local());
+
+        assert!(g1.require_write(&bob).is_err());
+        let off1 = g1.clock_state.lock().unwrap().1;
+        assert_eq!(off1, 0);
+
+        assert!(g1.require_write(&bob).is_err());
+        let off2 = g1.clock_state.lock().unwrap().1;
+        assert!(off2 > off1);
+
+        // Second governor sharing the same workspace must tail g1's denials and
+        // mint a strictly higher op_id without collisions.
+        assert!(g2.require_write(&bob).is_err());
+        let off_g2 = g2.clock_state.lock().unwrap().1;
+        assert!(off_g2 > off2);
+
+        let ops = OpLogStore::open(dir.path()).load();
+        assert_eq!(ops.ops().len(), 3);
+        let ids: Vec<u64> = ops.ops().iter().map(|o| o.op_id.counter).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
     }
 }

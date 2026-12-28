@@ -34,6 +34,12 @@ pub struct SharedKnowledge {
     pub access: KnowledgeAccess,
     /// Number of times this entry has been viewed.
     pub view_count: u32,
+    /// Optional owning domain ID for scoped prompt injection at scale.
+    #[serde(default)]
+    pub domain_id: Option<String>,
+    /// Optional frozen boundary contract ID referenced by downstream domains.
+    #[serde(default)]
+    pub contract_id: Option<String>,
 }
 
 /// Categories of shared knowledge.
@@ -170,6 +176,8 @@ impl SharedMemoryStore {
             pinned: false,
             access: KnowledgeAccess::Public,
             view_count: 0,
+            domain_id: None,
+            contract_id: None,
         };
         self.entries.insert(id.clone(), entry);
         id
@@ -196,6 +204,72 @@ impl SharedMemoryStore {
         if let Some(entry) = self.entries.get_mut(id) {
             entry.pinned = pinned;
         }
+    }
+
+    /// Assign optional domain and boundary-contract scope to an entry so prompt
+    /// injection at 1,000-agent scale excludes unrelated domains.
+    pub fn set_domain_scope(
+        &mut self,
+        id: &str,
+        domain_id: Option<String>,
+        contract_id: Option<String>,
+    ) -> bool {
+        if let Some(entry) = self.entries.get_mut(id) {
+            entry.domain_id = domain_id;
+            entry.contract_id = contract_id;
+            entry.updated_at = now_secs();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Render a deterministic, hard-capped prompt context block for `domain_id`.
+    ///
+    /// Includes only:
+    /// 1. Global pinned invariants (`pinned && domain_id.is_none() && contract_id.is_none()`)
+    /// 2. Entries scoped to `domain_id`
+    /// 3. Entries scoped to any contract in `upstream_contracts`
+    ///
+    /// Entries from unrelated domains (even if pinned inside those domains) are
+    /// excluded, and the returned string never exceeds `max_chars` bytes.
+    pub fn prompt_context_for_domain(
+        &self,
+        domain_id: &str,
+        upstream_contracts: &[&str],
+        max_chars: usize,
+    ) -> String {
+        let mut globals: Vec<&SharedKnowledge> = Vec::new();
+        let mut own_domain: Vec<&SharedKnowledge> = Vec::new();
+        let mut contracts: Vec<&SharedKnowledge> = Vec::new();
+
+        for entry in self.entries.values() {
+            if entry.pinned && entry.domain_id.is_none() && entry.contract_id.is_none() {
+                globals.push(entry);
+            } else if entry.domain_id.as_deref() == Some(domain_id) {
+                own_domain.push(entry);
+            } else if entry
+                .contract_id
+                .as_deref()
+                .is_some_and(|c| upstream_contracts.contains(&c))
+            {
+                contracts.push(entry);
+            }
+        }
+
+        globals.sort_by(|a, b| a.id.cmp(&b.id));
+        own_domain.sort_by(|a, b| a.id.cmp(&b.id));
+        contracts.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let mut out = String::new();
+        for entry in globals.into_iter().chain(own_domain).chain(contracts) {
+            let line = format!("- [{}] {}\n", entry.title, entry.content);
+            if out.len() + line.len() > max_chars {
+                break;
+            }
+            out.push_str(&line);
+        }
+        out
     }
 
     /// Record a view of an entry.
@@ -642,5 +716,62 @@ mod tests {
         let loaded = SharedMemoryStore::load(dir.path());
         assert_eq!(loaded.entries.len(), 1);
         assert_eq!(loaded.annotations.len(), 1);
+    }
+
+    #[test]
+    fn domain_scoped_prompt_context_filters_unrelated_and_caps_budget() {
+        let mut store = SharedMemoryStore::new();
+        let g_id = store.add_entry(
+            "Global",
+            "no unsafe without safety comment",
+            KnowledgeCategory::Conventions,
+            "arch",
+            vec![],
+        );
+        store.set_pinned(&g_id, true);
+
+        let own_id = store.add_entry(
+            "NetHTTP2",
+            "respect MAX_FRAME_SIZE 16384",
+            KnowledgeCategory::Architecture,
+            "agent-7",
+            vec![],
+        );
+        assert!(store.set_domain_scope(&own_id, Some("net".to_string()), None));
+
+        let contract_id = store.add_entry(
+            "MojoIPC",
+            "encode_frame_header keeps 2-arg compat",
+            KnowledgeCategory::Architecture,
+            "steward",
+            vec![],
+        );
+        assert!(store.set_domain_scope(
+            &contract_id,
+            None,
+            Some("contract::mojo_ipc".to_string()),
+        ));
+
+        let other_id = store.add_entry(
+            "V8Secret",
+            "unrelated pinned note from v8 domain",
+            KnowledgeCategory::Notes,
+            "agent-5",
+            vec![],
+        );
+        store.set_pinned(&other_id, true);
+        assert!(store.set_domain_scope(&other_id, Some("v8".to_string()), None));
+
+        let ctx = store.prompt_context_for_domain("net", &["contract::mojo_ipc"], 2048);
+        assert!(ctx.contains("Global"));
+        assert!(ctx.contains("NetHTTP2"));
+        assert!(ctx.contains("MojoIPC"));
+        assert!(!ctx.contains("V8Secret"));
+
+        // Hard character cap must be strictly enforced.
+        let capped = store.prompt_context_for_domain("net", &["contract::mojo_ipc"], 60);
+        assert!(capped.len() <= 60);
+        assert!(capped.contains("Global"));
+        assert!(!capped.contains("MojoIPC"));
     }
 }
