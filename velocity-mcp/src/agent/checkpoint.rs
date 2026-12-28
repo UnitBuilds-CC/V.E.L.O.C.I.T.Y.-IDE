@@ -10,8 +10,11 @@
 //! implementation used `stash push` + `stash pop`, which dropped the very stash
 //! it created — leaving `restore` with nothing to apply.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -263,6 +266,191 @@ impl Drop for CheckpointManager {
     }
 }
 
+// ─── Per-Agent File-Scoped Copy-on-Write Checkpoints ─────────────────────────
+
+/// Metadata and pre-edit byte snapshots for a single agent-scoped checkpoint.
+#[derive(Debug, Clone)]
+pub struct ScopedCheckpoint {
+    pub id: usize,
+    pub agent_id: String,
+    pub label: String,
+    pub created_at: u64,
+    pub files: Vec<PathBuf>,
+    snapshots: HashMap<PathBuf, Option<Vec<u8>>>,
+}
+
+/// Thread-safe, git-free, file-scoped copy-on-write checkpoint store for
+/// concurrent multi-agent runs.
+///
+/// Unlike [`CheckpointManager`] (which runs `git stash create` and restores
+/// with `git checkout <ref> -- .` across the entire workspace), every snapshot
+/// here captures **only** the exact files a given agent declares it will touch.
+/// Rolling back one agent never touches peer agents' landed edits and never
+/// contends on `.git/index.lock`.
+pub struct ScopedCheckpointStore {
+    workspace_root: PathBuf,
+    next_id: AtomicUsize,
+    checkpoints: Mutex<HashMap<usize, ScopedCheckpoint>>,
+}
+
+impl ScopedCheckpointStore {
+    /// Create a new scoped checkpoint store rooted at `workspace_root`.
+    /// Works identically with or without a `.git` repository.
+    pub fn new(workspace_root: &Path) -> Self {
+        Self {
+            workspace_root: workspace_root.to_path_buf(),
+            next_id: AtomicUsize::new(1),
+            checkpoints: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn resolve_path(&self, path: &Path) -> PathBuf {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.workspace_root.join(path)
+        }
+    }
+
+    /// Snapshot the current contents (or `None` if absent) of `rel_or_abs_files`
+    /// for `agent_id`. Returns the unique checkpoint ID.
+    pub fn snapshot_files(
+        &self,
+        agent_id: &str,
+        label: &str,
+        rel_or_abs_files: &[PathBuf],
+    ) -> Result<usize, String> {
+        let mut snapshots = HashMap::with_capacity(rel_or_abs_files.len());
+        let mut files = Vec::with_capacity(rel_or_abs_files.len());
+
+        for p in rel_or_abs_files {
+            let abs = self.resolve_path(p);
+            let bytes = if abs.exists() {
+                Some(
+                    std::fs::read(&abs)
+                        .map_err(|e| format!("snapshot read failed for {}: {e}", abs.display()))?,
+                )
+            } else {
+                None
+            };
+            snapshots.insert(abs, bytes);
+            files.push(p.clone());
+        }
+
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let created_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        let cp = ScopedCheckpoint {
+            id,
+            agent_id: agent_id.to_string(),
+            label: label.to_string(),
+            created_at,
+            files,
+            snapshots,
+        };
+
+        let mut guard = self
+            .checkpoints
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(id, cp);
+        Ok(id)
+    }
+
+    /// Restore ONLY the files captured in `checkpoint_id` without touching any
+    /// peer agent's files or invoking `git`. Returns the number of files restored
+    /// (or removed, for files that did not exist at snapshot time).
+    pub fn restore(&self, checkpoint_id: usize) -> Result<usize, String> {
+        let cp = {
+            let mut guard = self
+                .checkpoints
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .remove(&checkpoint_id)
+                .ok_or_else(|| format!("Scoped checkpoint {checkpoint_id} not found"))?
+        };
+
+        let mut restored = 0usize;
+        for (abs_path, prior) in cp.snapshots {
+            match prior {
+                Some(bytes) => {
+                    if let Some(parent) = abs_path.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| {
+                            format!("mkdir failed restoring {}: {e}", abs_path.display())
+                        })?;
+                    }
+                    // Atomic temp-file write + rename (with direct write fallback
+                    // if rename collides on Windows).
+                    let tmp_name = format!(
+                        ".{}.vel_restore_{}_{}.tmp",
+                        abs_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "file".to_string()),
+                        std::process::id(),
+                        cp.id
+                    );
+                    let tmp_path = abs_path
+                        .parent()
+                        .unwrap_or(&self.workspace_root)
+                        .join(tmp_name);
+                    std::fs::write(&tmp_path, &bytes).map_err(|e| {
+                        format!("temp write failed restoring {}: {e}", abs_path.display())
+                    })?;
+                    if std::fs::rename(&tmp_path, &abs_path).is_err() {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        std::fs::write(&abs_path, &bytes).map_err(|e| {
+                            format!("write failed restoring {}: {e}", abs_path.display())
+                        })?;
+                    }
+                    restored += 1;
+                }
+                None => {
+                    if abs_path.exists() {
+                        std::fs::remove_file(&abs_path)
+                            .map_err(|e| format!("remove failed for {}: {e}", abs_path.display()))?;
+                        restored += 1;
+                    }
+                }
+            }
+        }
+        Ok(restored)
+    }
+
+    /// Discard a checkpoint without rolling back files (e.g. after a turn lands).
+    pub fn discard(&self, checkpoint_id: usize) -> bool {
+        let mut guard = self
+            .checkpoints
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(&checkpoint_id).is_some()
+    }
+
+    /// Drop all checkpoints belonging to `agent_id`. Returns the count dropped.
+    pub fn cleanup_agent(&self, agent_id: &str) -> usize {
+        let mut guard = self
+            .checkpoints
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = guard.len();
+        guard.retain(|_, cp| cp.agent_id != agent_id);
+        before - guard.len()
+    }
+
+    /// Number of active checkpoints currently held in memory.
+    pub fn count(&self) -> usize {
+        let guard = self
+            .checkpoints
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,5 +642,103 @@ mod tests {
         assert!(mgr.next_id > 7);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scoped_checkpoint_restores_only_agent_files_without_touching_peers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ScopedCheckpointStore::new(tmp.path());
+
+        let file_a = PathBuf::from("src/a.rs");
+        let new_a = PathBuf::from("src/new_a.rs");
+        let file_b = PathBuf::from("src/b.rs");
+
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(tmp.path().join(&file_a), "pub fn a() -> u32 { 1 }\n").unwrap();
+
+        let cp_a = store
+            .snapshot_files("agent-a", "turn-1", &[file_a.clone(), new_a.clone()])
+            .unwrap();
+        assert_eq!(store.count(), 1);
+
+        // Agent A mutates a.rs and creates new_a.rs while Agent B lands b.rs.
+        std::fs::write(tmp.path().join(&file_a), "BROKEN").unwrap();
+        std::fs::write(tmp.path().join(&new_a), "pub fn temp() {}\n").unwrap();
+        std::fs::write(tmp.path().join(&file_b), "pub fn b() -> u32 { 42 }\n").unwrap();
+
+        let restored = store.restore(cp_a).unwrap();
+        assert_eq!(restored, 2);
+        assert_eq!(store.count(), 0);
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join(&file_a)).unwrap(),
+            "pub fn a() -> u32 { 1 }\n"
+        );
+        assert!(!tmp.path().join(&new_a).exists());
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join(&file_b)).unwrap(),
+            "pub fn b() -> u32 { 42 }\n",
+            "peer agent's landed file must never be touched"
+        );
+    }
+
+    #[test]
+    fn scoped_checkpoint_works_without_git_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!tmp.path().join(".git").exists());
+        let store = ScopedCheckpointStore::new(tmp.path());
+        let f = PathBuf::from("module.rs");
+        std::fs::write(tmp.path().join(&f), "v1").unwrap();
+        let id = store
+            .snapshot_files("agent-0", "init", std::slice::from_ref(&f))
+            .unwrap();
+        std::fs::write(tmp.path().join(&f), "v2").unwrap();
+        assert_eq!(store.restore(id).unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(tmp.path().join(&f)).unwrap(), "v1");
+    }
+
+    #[test]
+    fn scoped_checkpoint_concurrent_32_agents_no_interference() {
+        use std::sync::Arc;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(ScopedCheckpointStore::new(tmp.path()));
+
+        let handles: Vec<_> = (0..32usize)
+            .map(|i| {
+                let store = store.clone();
+                let root = tmp.path().to_path_buf();
+                std::thread::spawn(move || {
+                    let rel = PathBuf::from(format!("agent_{i}.rs"));
+                    let abs = root.join(&rel);
+                    let orig = format!("orig_{i}");
+                    let mutated = format!("landed_{i}");
+                    std::fs::write(&abs, &orig).unwrap();
+                    let id = store
+                        .snapshot_files(&format!("agent-{i}"), "edit", &[rel])
+                        .unwrap();
+                    std::fs::write(&abs, &mutated).unwrap();
+                    if i % 2 == 0 {
+                        store.restore(id).unwrap();
+                        assert_eq!(std::fs::read_to_string(&abs).unwrap(), orig);
+                    } else {
+                        assert!(store.discard(id));
+                        assert_eq!(std::fs::read_to_string(&abs).unwrap(), mutated);
+                    }
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(store.count(), 0);
+        for i in 0..32usize {
+            let content = std::fs::read_to_string(tmp.path().join(format!("agent_{i}.rs"))).unwrap();
+            let expected = if i % 2 == 0 {
+                format!("orig_{i}")
+            } else {
+                format!("landed_{i}")
+            };
+            assert_eq!(content, expected);
+        }
     }
 }

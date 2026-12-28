@@ -902,11 +902,58 @@ fn run_chromium_subsystem_turns(
 }
 
 /// Runs a genuine agent thinking + code synthesis loop (and self-correction if rustc fails).
+#[allow(clippy::too_many_arguments)]
+fn record_ledger_attempt(
+    router: &Mutex<ProviderRouter>,
+    attempt_ledger: &Mutex<AttemptAuditLedger>,
+    next_attempt_id: &AtomicU64,
+    agent_id: &str,
+    lane_id: &str,
+    turn_index: u32,
+    retry_index: u32,
+    provider: &str,
+    model: &str,
+    latency_ms: u128,
+    input_tokens: u64,
+    output_tokens: u64,
+    outcome: AttemptOutcome,
+    diagnostic: Option<String>,
+) {
+    let attempt_id = next_attempt_id.fetch_add(1, Ordering::Relaxed) + 1;
+    let cost_usd = router
+        .lock()
+        .map(|r| r.estimate_cost_usd(model, input_tokens, output_tokens))
+        .unwrap_or(0.0);
+    if let Ok(mut ledger) = attempt_ledger.lock() {
+        ledger.record(AttemptRecord {
+            attempt_id,
+            agent_id: agent_id.to_string(),
+            lane_id: lane_id.to_string(),
+            turn_index,
+            retry_index,
+            provider: provider.to_string(),
+            model: model.to_string(),
+            latency_ms: latency_ms as u64,
+            input_tokens,
+            output_tokens,
+            cost_usd,
+            outcome,
+            diagnostic,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn agent_think_and_synthesize(
     cfg: &LiveProviderConfig,
     tracker: &LlmTracker,
     t_global: Instant,
     slot_hint: usize,
+    agent_id: &str,
+    lane_id: &str,
+    router: &Mutex<ProviderRouter>,
+    attempt_ledger: &Mutex<AttemptAuditLedger>,
+    next_attempt_id: &AtomicU64,
     brief: &str,
     compile_target: Option<(&Path, &Path)>,
 ) -> (String, String, String, String, u128, u128, u128, usize) {
@@ -917,7 +964,7 @@ fn agent_think_and_synthesize(
     let mut last_err = String::new();
 
     for attempt in 1..=3 {
-        let (raw, provider, model, ms, _, _) =
+        let (raw, provider, model, ms, in_tok, out_tok) =
             call_live_llm(cfg, tracker, slot_hint + attempt, sys, &prompt)
                 .unwrap_or_else(|e| panic!("Live agent LLM failed (zero mock fallback): {e}"));
         total_ms += ms;
@@ -926,6 +973,22 @@ fn agent_think_and_synthesize(
             fs::write(rs_path, &code).expect("write agent rust file");
             match rustc_compile_check(rs_path, rlib_path) {
                 Ok(()) => {
+                    record_ledger_attempt(
+                        router,
+                        attempt_ledger,
+                        next_attempt_id,
+                        agent_id,
+                        lane_id,
+                        0,
+                        (attempt - 1) as u32,
+                        &provider,
+                        &model,
+                        ms,
+                        in_tok,
+                        out_tok,
+                        AttemptOutcome::Landed,
+                        None,
+                    );
                     let _ = fs::remove_file(rlib_path);
                     let llm_end_us = t_global.elapsed().as_micros();
                     return (
@@ -940,6 +1003,23 @@ fn agent_think_and_synthesize(
                     );
                 }
                 Err(stderr) => {
+                    let diag_excerpt: String = stderr.chars().take(240).collect();
+                    record_ledger_attempt(
+                        router,
+                        attempt_ledger,
+                        next_attempt_id,
+                        agent_id,
+                        lane_id,
+                        0,
+                        (attempt - 1) as u32,
+                        &provider,
+                        &model,
+                        ms,
+                        in_tok,
+                        out_tok,
+                        AttemptOutcome::CompileRejected,
+                        Some(diag_excerpt),
+                    );
                     last_err = stderr;
                     prompt = format!(
                         "{brief}\n\nYour previous code failed `rustc --edition 2021 --crate-type lib`:\n{last_err}\nThink through the compiler error in `<thinking>...</thinking>` and output corrected standalone Rust 2021 code in ```rust ... ```."
@@ -947,6 +1027,22 @@ fn agent_think_and_synthesize(
                 }
             }
         } else {
+            record_ledger_attempt(
+                router,
+                attempt_ledger,
+                next_attempt_id,
+                agent_id,
+                lane_id,
+                0,
+                (attempt - 1) as u32,
+                &provider,
+                &model,
+                ms,
+                in_tok,
+                out_tok,
+                AttemptOutcome::Landed,
+                None,
+            );
             let llm_end_us = t_global.elapsed().as_micros();
             return (
                 thinking,
@@ -963,9 +1059,15 @@ fn agent_think_and_synthesize(
     panic!("Agent failed rustc after 3 live thinking attempts:\n{last_err}");
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mediate_and_verify_single_file(
     cfg: &LiveProviderConfig,
     tracker: &LlmTracker,
+    agent_id: &str,
+    lane_id: &str,
+    router: &Mutex<ProviderRouter>,
+    attempt_ledger: &Mutex<AttemptAuditLedger>,
+    next_attempt_id: &AtomicU64,
     target_path: &Path,
     out_rlib: &Path,
     base_prompt: &str,
@@ -975,7 +1077,7 @@ fn mediate_and_verify_single_file(
     let mut last_err = String::new();
 
     for attempt in 1..=3 {
-        let (raw, provider, model, ms, _, _) =
+        let (raw, provider, model, ms, in_tok, out_tok) =
             call_live_llm(cfg, tracker, 10 + attempt, sys, &prompt).unwrap_or_else(|e| {
                 panic!("Live mediation failed (refusing hardcoded fallback): {e}")
             });
@@ -983,10 +1085,43 @@ fn mediate_and_verify_single_file(
         fs::write(target_path, &code).expect("write mediated rust file");
         match rustc_compile_check(target_path, out_rlib) {
             Ok(()) => {
+                record_ledger_attempt(
+                    router,
+                    attempt_ledger,
+                    next_attempt_id,
+                    agent_id,
+                    lane_id,
+                    0,
+                    (attempt - 1) as u32,
+                    &provider,
+                    &model,
+                    ms,
+                    in_tok,
+                    out_tok,
+                    AttemptOutcome::Landed,
+                    None,
+                );
                 let _ = fs::remove_file(out_rlib);
                 return (code, provider, model, ms, attempt);
             }
             Err(stderr) => {
+                let diag_excerpt: String = stderr.chars().take(240).collect();
+                record_ledger_attempt(
+                    router,
+                    attempt_ledger,
+                    next_attempt_id,
+                    agent_id,
+                    lane_id,
+                    0,
+                    (attempt - 1) as u32,
+                    &provider,
+                    &model,
+                    ms,
+                    in_tok,
+                    out_tok,
+                    AttemptOutcome::CompileRejected,
+                    Some(diag_excerpt),
+                );
                 last_err = stderr;
                 prompt = format!(
                     "{base_prompt}\n\nYour previous merge failed rustc with:\n{last_err}\nFix the code and return `<thinking>...</thinking>` plus valid Rust 2021 code in ```rust ... ```."
@@ -997,9 +1132,15 @@ fn mediate_and_verify_single_file(
     panic!("Mediated file failed rustc after 3 live attempts:\n{last_err}");
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mediate_and_verify_paired_module(
     cfg: &LiveProviderConfig,
     tracker: &LlmTracker,
+    agent_id: &str,
+    lane_id: &str,
+    router: &Mutex<ProviderRouter>,
+    attempt_ledger: &Mutex<AttemptAuditLedger>,
+    next_attempt_id: &AtomicU64,
     ws_src: &Path,
     core_api_path: &Path,
     caller_code: &str,
@@ -1015,18 +1156,51 @@ fn mediate_and_verify_paired_module(
     let mut prompt = base_prompt.to_string();
     let mut last_err = String::new();
     for attempt in 1..=3 {
-        let (raw, provider, model, ms, _, _) =
+        let (raw, provider, model, ms, in_tok, out_tok) =
             call_live_llm(cfg, tracker, 20 + attempt, sys, &prompt)
                 .unwrap_or_else(|e| panic!("Live semantic mediation failed: {e}"));
         let (_thinking, code) = extract_thinking_and_rust(&raw);
         fs::write(core_api_path, &code).expect("write mediated core_api.rs");
         match rustc_compile_check(&root_rs, out_rlib) {
             Ok(()) => {
+                record_ledger_attempt(
+                    router,
+                    attempt_ledger,
+                    next_attempt_id,
+                    agent_id,
+                    lane_id,
+                    0,
+                    (attempt - 1) as u32,
+                    &provider,
+                    &model,
+                    ms,
+                    in_tok,
+                    out_tok,
+                    AttemptOutcome::Landed,
+                    None,
+                );
                 let _ = fs::remove_file(&root_rs);
                 let _ = fs::remove_file(out_rlib);
                 return (code, provider, model, ms, attempt);
             }
             Err(stderr) => {
+                let diag_excerpt: String = stderr.chars().take(240).collect();
+                record_ledger_attempt(
+                    router,
+                    attempt_ledger,
+                    next_attempt_id,
+                    agent_id,
+                    lane_id,
+                    0,
+                    (attempt - 1) as u32,
+                    &provider,
+                    &model,
+                    ms,
+                    in_tok,
+                    out_tok,
+                    AttemptOutcome::CompileRejected,
+                    Some(diag_excerpt),
+                );
                 last_err = stderr;
                 prompt = format!(
                     "{base_prompt}\n\nYour previous attempt failed rustc when compiled alongside service.rs:\n{last_err}\nFix core_api.rs so BOTH service.rs and the new function compile cleanly."
@@ -1224,6 +1398,11 @@ fn live_vc_ten_agent_concurrent_proof() {
         &llm_tracker,
         t_global,
         0,
+        "agent-single",
+        "baseline",
+        &provider_router,
+        &attempt_ledger,
+        &next_attempt_id,
         "Implement `pub fn sla_uptime_bps(up_secs: u64, total_secs: u64) -> u32` returning basis points (0..=10000), returning 10000 when total_secs == 0 and clamping up_secs <= total_secs.",
         Some((&single_rs_abs, &single_rlib_abs)),
     );
@@ -1515,6 +1694,11 @@ fn live_vc_ten_agent_concurrent_proof() {
                     &tracker,
                     t_global,
                     0,
+                    "agent-0",
+                    "lane-0",
+                    &provider_router,
+                    &attempt_ledger,
+                    &next_attempt_id,
                     &format!(
                         "Given `src/blink_dom_node.rs`:\n```rust\n{shared_calc_init}```\nRewrite `pub fn compute_box_width(content_w: i32, padding: i32, border: i32) -> i32` to implement CSS `box-sizing: border-box` semantics: the returned outer box width must be `content_w.max(padding * 2 + border * 2)` (so padding and border fit inside `content_w`, never added on top)."
                     ),
@@ -1670,6 +1854,11 @@ fn live_vc_ten_agent_concurrent_proof() {
                     &tracker,
                     t_global,
                     1,
+                    "agent-1",
+                    "lane-1",
+                    &provider_router,
+                    &attempt_ledger,
+                    &next_attempt_id,
                     &format!(
                         "Given `src/blink_dom_node.rs`:\n```rust\n{shared_calc_init}```\nRewrite `pub fn compute_box_width(content_w: i32, padding: i32, border: i32) -> i32` to enforce overflow-safe `content-box` semantics: clamp negative inputs to 0 and return `c.saturating_add(p.saturating_mul(2)).saturating_add(b.saturating_mul(2))`."
                     ),
@@ -1737,7 +1926,18 @@ fn live_vc_ten_agent_concurrent_proof() {
                  MEDIATE (do NOT concatenate duplicate functions): introduce `pub enum BoxSizing {{ ContentBox, BorderBox }}`, keep backward-compatible `pub fn compute_box_width(content_w: i32, padding: i32, border: i32) -> i32` using Agent 1's overflow-safe saturating content-box math, AND add `pub fn compute_box_width_with_sizing(content_w: i32, padding: i32, border: i32, sizing: BoxSizing) -> i32` supporting BOTH Agent 0's BorderBox and Agent 1's ContentBox safely."
             );
             let (merged_code, m_prov, m_model, med_ms, med_attempts) =
-                mediate_and_verify_single_file(&cfg, &tracker, &target_file, &out_rlib, &med_prompt);
+                mediate_and_verify_single_file(
+                    &cfg,
+                    &tracker,
+                    "mediator-direct-line",
+                    "mediation-direct-line",
+                    &provider_router,
+                    &attempt_ledger,
+                    &next_attempt_id,
+                    &target_file,
+                    &out_rlib,
+                    &med_prompt,
+                );
 
             let root_after = {
                 let _g = oplog_lock.lock().unwrap();
@@ -1925,7 +2125,7 @@ fn live_vc_ten_agent_concurrent_proof() {
             let mut model = String::new();
             for att in 1..=3 {
                 attempts = att;
-                let (raw, pr, mo, ms, _, _) = call_live_llm(&cfg, &tracker, 2, sys, &p2)
+                let (raw, pr, mo, ms, in_tok, out_tok) = call_live_llm(&cfg, &tracker, 2, sys, &p2)
                     .expect("agent-2 live LLM");
                 llm_ms += ms;
                 prov = pr;
@@ -1935,8 +2135,43 @@ fn live_vc_ten_agent_concurrent_proof() {
                 code2 = cd;
                 fs::write(&a2_service, &code2).expect("write a2 gpu_compositor");
                 match rustc_compile_check(&a2_root, &a2_rlib) {
-                    Ok(()) => break,
+                    Ok(()) => {
+                        record_ledger_attempt(
+                            &provider_router,
+                            &attempt_ledger,
+                            &next_attempt_id,
+                            "agent-2",
+                            "lane-2",
+                            0,
+                            (att - 1) as u32,
+                            &prov,
+                            &model,
+                            ms,
+                            in_tok,
+                            out_tok,
+                            AttemptOutcome::Landed,
+                            None,
+                        );
+                        break;
+                    }
                     Err(err) => {
+                        let diag_excerpt: String = err.chars().take(240).collect();
+                        record_ledger_attempt(
+                            &provider_router,
+                            &attempt_ledger,
+                            &next_attempt_id,
+                            "agent-2",
+                            "lane-2",
+                            0,
+                            (att - 1) as u32,
+                            &prov,
+                            &model,
+                            ms,
+                            in_tok,
+                            out_tok,
+                            AttemptOutcome::CompileRejected,
+                            Some(diag_excerpt),
+                        );
                         p2 = format!("{base_p2}\n\nFailed rustc:\n{err}\nFix `gpu_compositor.rs` and return `<thinking>...</thinking>` + ```rust ... ```.");
                     }
                 }
@@ -2093,6 +2328,11 @@ fn live_vc_ten_agent_concurrent_proof() {
                     &tracker,
                     t_global,
                     3,
+                    "agent-3",
+                    "lane-3",
+                    &provider_router,
+                    &attempt_ledger,
+                    &next_attempt_id,
                     &format!(
                         "Given `src/mojo_ipc.rs`:\n```rust\n{core_api_init}```\nChange `encode_frame_header` to accept a 3rd parameter `flags: u16` (packing `flags` into bits 48..63) for urgent compositor frames."
                     ),
@@ -2167,6 +2407,11 @@ fn live_vc_ten_agent_concurrent_proof() {
                 mediate_and_verify_paired_module(
                     &cfg,
                     &tracker,
+                    "mediator-semantic",
+                    "mediation-semantic",
+                    &provider_router,
+                    &attempt_ledger,
+                    &next_attempt_id,
                     &ws.join("src"),
                     &core_api_path,
                     &caller_for_compile,
@@ -2466,6 +2711,11 @@ fn live_vc_ten_agent_concurrent_proof() {
         workspace_integration_gate,
         attempt_ledger_summary,
     };
+
+    assert_eq!(
+        report.attempt_ledger_summary.total_attempts, report.total_live_llm_calls,
+        "AttemptAuditLedger must account for 100% of live LLM calls"
+    );
 
     let json_out = serde_json::to_string_pretty(&report).expect("serialize evidence report");
     if let Ok(out_path) = std::env::var("HB_LIVE_PROOF_OUT") {

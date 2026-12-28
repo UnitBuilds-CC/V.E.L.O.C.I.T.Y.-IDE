@@ -163,7 +163,12 @@ pub fn dispatch_remote_integration_gate(
     let url = format!("{trimmed}/v1/build/integration_gate");
     let modules_checked: Vec<String> = module_files
         .iter()
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .map(|p| {
+            p.strip_prefix(output_root)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
         .collect();
     let target = BuildExecutionTarget::RemoteDrone {
         endpoint: trimmed.to_string(),
@@ -220,7 +225,12 @@ pub fn run_workspace_integration_gate(
     }
     let modules_checked: Vec<String> = module_files
         .iter()
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .map(|p| {
+            p.strip_prefix(output_root)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
         .collect();
 
     if output_root.join("Cargo.toml").is_file() {
@@ -1002,6 +1012,14 @@ mod tests {
             report.errors
         );
         assert_eq!(report.modules_checked.len(), 2);
+        assert!(
+            report
+                .modules_checked
+                .iter()
+                .all(|m| !m.contains(":/") && !m.starts_with('/')),
+            "expected workspace-relative modules_checked, got {:?}",
+            report.modules_checked
+        );
         assert!(report.errors.is_empty());
     }
 
