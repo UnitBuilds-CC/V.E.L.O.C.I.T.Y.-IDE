@@ -63,6 +63,20 @@ impl SiteMapTaskRouter {
         site_map: &SiteMap,
         catalogs: &[ProviderModelCatalog],
     ) -> Vec<RoutedSubAgentTask> {
+        self.route_tasks_with_max(goal, kind, files, site_map, catalogs, MAX_ROUTED_TASKS)
+    }
+
+    /// Route tasks using an explicit partition ceiling (e.g. derived from a
+    /// preflight capacity estimator instead of the default [`MAX_ROUTED_TASKS`]).
+    pub fn route_tasks_with_max(
+        &self,
+        goal: &str,
+        kind: AgentTaskKind,
+        files: &[PathBuf],
+        site_map: &SiteMap,
+        catalogs: &[ProviderModelCatalog],
+        max_tasks: usize,
+    ) -> Vec<RoutedSubAgentTask> {
         let policy = self
             .instruction_registry
             .policy_for_kind(kind)
@@ -75,7 +89,7 @@ impl SiteMapTaskRouter {
             .or_else(|| self.instruction_registry.templates().first());
         let partitions = consolidate_partitions(
             partition_files_by_policy(files, site_map, policy.decomposition_style),
-            MAX_ROUTED_TASKS,
+            max_tasks,
         );
         let ranked_models = rank_candidates(kind, catalogs);
 
@@ -147,16 +161,18 @@ pub fn partition_files_by_policy(
 /// rediscovering the workspace from scratch.
 pub const MAX_ROUTED_TASKS: usize = 8;
 
-/// Collapse an explosion of per-file partitions into module-sized ones.
+/// Collapse an explosion of per-file partitions into balanced module-sized bins.
 /// First groups by parent directory (a directory is the cheapest honest proxy
-/// for a semantic module when the SiteMap has no coupling edges), then merges
-/// the smallest groups until the ceiling is met. A plan already under the
-/// ceiling is returned untouched, so coupling-based splits are never undone.
+/// for a semantic module when the SiteMap has no coupling edges), then applies
+/// Longest-Processing-Time (LPT) bin-packing so excess groups merge into the
+/// *smallest* bin rather than piling onto the largest one. A plan already under
+/// the ceiling is returned untouched, so coupling-based splits are never undone.
 pub fn consolidate_partitions(
     partitions: Vec<Vec<PathBuf>>,
     max_tasks: usize,
 ) -> Vec<Vec<PathBuf>> {
-    if partitions.len() <= max_tasks.max(1) {
+    let cap = max_tasks.max(1);
+    if partitions.len() <= cap {
         return partitions;
     }
     let mut groups: Vec<(String, Vec<PathBuf>)> = Vec::new();
@@ -171,16 +187,23 @@ pub fn consolidate_partitions(
             None => groups.push((dir, partition)),
         }
     }
-    while groups.len() > max_tasks {
-        groups.sort_by_key(|group| std::cmp::Reverse(group.1.len()));
-        let (_, smallest) = groups.pop().expect("groups longer than max_tasks");
-        groups
-            .first_mut()
-            .expect("groups not empty")
-            .1
-            .extend(smallest);
+    if groups.len() <= cap {
+        return groups.into_iter().map(|(_, files)| files).collect();
     }
-    groups.into_iter().map(|(_, files)| files).collect()
+    groups.sort_by_key(|group| std::cmp::Reverse(group.1.len()));
+    let mut bins: Vec<Vec<PathBuf>> = Vec::with_capacity(cap);
+    let mut iter = groups.into_iter();
+    for _ in 0..cap {
+        if let Some((_, files)) = iter.next() {
+            bins.push(files);
+        }
+    }
+    for (_, files) in iter {
+        if let Some(smallest_bin) = bins.iter_mut().min_by_key(|bin| bin.len()) {
+            smallest_bin.extend(files);
+        }
+    }
+    bins
 }
 
 pub fn partition_files_by_coupling(files: &[PathBuf], site_map: &SiteMap) -> Vec<Vec<PathBuf>> {
@@ -720,5 +743,35 @@ mod tests {
         ];
         let consolidated = consolidate_partitions(partitions.clone(), MAX_ROUTED_TASKS);
         assert_eq!(consolidated, partitions);
+    }
+
+    #[test]
+    fn consolidate_partitions_lpt_balances_bins_without_straggler() {
+        let partitions: Vec<Vec<PathBuf>> = (0..20)
+            .map(|i| vec![PathBuf::from(format!("dir_{i}/mod_{i}.rs"))])
+            .collect();
+        let bins = consolidate_partitions(partitions, 4);
+        assert_eq!(bins.len(), 4);
+        let sizes: Vec<usize> = bins.iter().map(|b| b.len()).collect();
+        assert_eq!(sizes, vec![5, 5, 5, 5], "expected balanced LPT bins, got {sizes:?}");
+    }
+
+    #[test]
+    fn route_tasks_with_max_scales_past_default_ceiling() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let site_map = SiteMap::open(temp.path(), 0).unwrap();
+        let router = SiteMapTaskRouter::open(temp.path());
+        let files: Vec<PathBuf> = (0..20)
+            .map(|i| PathBuf::from(format!("pkg_{i}/file_{i}.rs")))
+            .collect();
+        let routes = router.route_tasks_with_max(
+            "refactor isolated modules",
+            AgentTaskKind::Refactor,
+            &files,
+            &site_map,
+            &[],
+            20,
+        );
+        assert_eq!(routes.len(), 20);
     }
 }

@@ -17,13 +17,23 @@
 //! [`SiteMap`] is supplied. [`MediatorArena`] is a thin wrapper over it, and the
 //! coordination bus claims route through [`WriteGate::claim_whole_file`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use velocity_ide::hash_str;
 use velocity_ide::site_map::SiteMap;
+
+/// Number of independent hash-partitioned lock shards (power of two).
+/// Eliminates global write-lock contention across 100–1,000+ concurrent agents.
+const SHARD_COUNT: usize = 64;
+
+#[inline]
+fn shard_idx(hash: u64) -> usize {
+    (hash as usize) & (SHARD_COUNT - 1)
+}
 
 /// Held locks older than this are pruned on the next periodic sweep. Matches the
 /// threshold the mediator has always used, so no live lock lifetime changes.
@@ -294,19 +304,13 @@ fn extract_rust_decl_symbol(trimmed_line: &str) -> Option<String> {
     None
 }
 
-#[derive(Default)]
-struct LockTable {
-    /// File-level locks indexed by canonical `path_identity_hash` for O(1) lookup.
-    file_locks: HashMap<u64, Vec<EditLock>>,
-    /// Directory/scope-wide locks (small list; scanned only when non-empty).
-    dir_locks: Vec<EditLock>,
-    /// Reverse index: `agent_id` -> set of canonical file hashes it holds.
-    by_agent: HashMap<String, HashSet<u64>>,
-}
-
-/// The single authoritative lock table shared by every write path.
+/// The single authoritative lock table shared by every write path, sharded
+/// across 64 independent `RwLock` buckets so concurrent edits on disjoint files
+/// never contend on a single global mutex.
 pub struct WriteGate {
-    locks: RwLock<LockTable>,
+    shards: Box<[RwLock<HashMap<u64, Vec<EditLock>>>; SHARD_COUNT]>,
+    dir_locks: RwLock<Vec<EditLock>>,
+    dir_lock_count: AtomicUsize,
     last_prune_unix: AtomicU64,
 }
 
@@ -318,20 +322,46 @@ impl Default for WriteGate {
 
 impl WriteGate {
     pub fn new() -> Self {
+        let mut vec = Vec::with_capacity(SHARD_COUNT);
+        for _ in 0..SHARD_COUNT {
+            vec.push(RwLock::new(HashMap::new()));
+        }
+        let shards: Box<[RwLock<HashMap<u64, Vec<EditLock>>>; SHARD_COUNT]> = vec
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| panic!("SHARD_COUNT mismatch"));
         Self {
-            locks: RwLock::new(LockTable::default()),
+            shards,
+            dir_locks: RwLock::new(Vec::new()),
+            dir_lock_count: AtomicUsize::new(0),
             last_prune_unix: AtomicU64::new(now_unix()),
         }
     }
 
-    fn read_table(&self) -> RwLockReadGuard<'_, LockTable> {
-        self.locks
+    #[inline]
+    fn read_shard(&self, idx: usize) -> RwLockReadGuard<'_, HashMap<u64, Vec<EditLock>>> {
+        self.shards[idx]
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn write_table(&self) -> RwLockWriteGuard<'_, LockTable> {
-        self.locks
+    #[inline]
+    fn write_shard(&self, idx: usize) -> RwLockWriteGuard<'_, HashMap<u64, Vec<EditLock>>> {
+        self.shards[idx]
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[inline]
+    fn read_dirs(&self) -> RwLockReadGuard<'_, Vec<EditLock>> {
+        self.dir_locks
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[inline]
+    fn write_dirs(&self) -> RwLockWriteGuard<'_, Vec<EditLock>> {
+        self.dir_locks
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -403,26 +433,31 @@ impl WriteGate {
         let now = Instant::now();
         let unix = now_unix();
         let target_hash = path_identity_hash(file_path);
-        let target_canonical = canonicalize_scope_path(file_path);
-        let mut table = self.write_table();
         let mut renewed = false;
 
-        if let Some(locks) = table.file_locks.get_mut(&target_hash) {
-            for lock in locks {
-                if lock.agent_id == agent_id {
+        {
+            let mut shard = self.write_shard(shard_idx(target_hash));
+            if let Some(locks) = shard.get_mut(&target_hash) {
+                for lock in locks {
+                    if lock.agent_id == agent_id {
+                        lock.timestamp = now;
+                        lock.claimed_unix = unix;
+                        renewed = true;
+                    }
+                }
+            }
+        }
+        if self.dir_lock_count.load(Ordering::Relaxed) > 0 {
+            let target_canonical = canonicalize_scope_path(file_path);
+            let mut dirs = self.write_dirs();
+            for lock in dirs.iter_mut() {
+                if lock.agent_id == agent_id
+                    && canonicalize_scope_path(&lock.file_path) == target_canonical
+                {
                     lock.timestamp = now;
                     lock.claimed_unix = unix;
                     renewed = true;
                 }
-            }
-        }
-        for lock in &mut table.dir_locks {
-            if lock.agent_id == agent_id
-                && canonicalize_scope_path(&lock.file_path) == target_canonical
-            {
-                lock.timestamp = now;
-                lock.claimed_unix = unix;
-                renewed = true;
             }
         }
         renewed
@@ -488,8 +523,91 @@ impl WriteGate {
         StreamConflictSniffer::new(self, site_map, agent_id, default_file)
     }
 
+    fn check_file_bucket(
+        bucket: &HashMap<u64, Vec<EditLock>>,
+        requested_hash: u64,
+        requested: &EditLock,
+    ) -> Result<(), Conflict> {
+        let Some(existing_locks) = bucket.get(&requested_hash) else {
+            return Ok(());
+        };
+        let (req_start, req_end) = requested.line_range;
+        for existing in existing_locks {
+            if existing.agent_id == requested.agent_id {
+                continue;
+            }
+            if let (Some(req_sym), Some(exist_sym)) = (&requested.symbol, &existing.symbol) {
+                if req_sym == exist_sym {
+                    return Err(Conflict {
+                        file_path: requested.file_path.clone(),
+                        existing_lock: existing.clone(),
+                        requested_lock: requested.clone(),
+                        kind: ConflictKind::DirectLine,
+                    });
+                }
+                continue;
+            }
+            let (exist_start, exist_end) = existing.line_range;
+            if req_start <= exist_end && req_end >= exist_start {
+                return Err(Conflict {
+                    file_path: requested.file_path.clone(),
+                    existing_lock: existing.clone(),
+                    requested_lock: requested.clone(),
+                    kind: ConflictKind::DirectLine,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn check_dir_locks(&self, requested: &EditLock, requested_is_dir: bool) -> Result<(), Conflict> {
+        if self.dir_lock_count.load(Ordering::Relaxed) == 0 {
+            return Ok(());
+        }
+        let dirs = self.read_dirs();
+        for existing in dirs.iter() {
+            if existing.agent_id == requested.agent_id {
+                continue;
+            }
+            if scopes_overlap(
+                &requested.file_path,
+                requested_is_dir,
+                &existing.file_path,
+                true,
+            ) {
+                return Err(Conflict {
+                    file_path: requested.file_path.clone(),
+                    existing_lock: existing.clone(),
+                    requested_lock: requested.clone(),
+                    kind: ConflictKind::ScopeOverlap,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn check_semantic_callers_in_bucket(
+        bucket: &HashMap<u64, Vec<EditLock>>,
+        caller_hash: u64,
+        requested: &EditLock,
+    ) -> Result<(), Conflict> {
+        if let Some(other_locks) = bucket.get(&caller_hash) {
+            for existing in other_locks {
+                if existing.agent_id != requested.agent_id {
+                    return Err(Conflict {
+                        file_path: requested.file_path.clone(),
+                        existing_lock: existing.clone(),
+                        requested_lock: requested.clone(),
+                        kind: ConflictKind::Semantic,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Non-mutating conflict check used by [`StreamConflictSniffer`].
-    /// Acquires only a shared read lock.
+    /// Acquires only short shared read locks.
     fn check_conflict(
         &self,
         file_path: &Path,
@@ -498,8 +616,8 @@ impl WriteGate {
         agent_id: &str,
         site_map: Option<&SiteMap>,
     ) -> Result<(), Conflict> {
-        let table = self.read_table();
         let requested_hash = path_identity_hash(file_path);
+        let requested_is_dir = is_dir_scope(file_path, line_range);
         let requested = EditLock {
             file_path: file_path.to_path_buf(),
             line_range,
@@ -510,7 +628,47 @@ impl WriteGate {
             intent_summary: None,
             ttl: None,
         };
-        Self::find_conflict_locked(&table, requested_hash, &requested, site_map)
+
+        self.check_dir_locks(&requested, requested_is_dir)?;
+
+        if requested_is_dir {
+            for idx in 0..SHARD_COUNT {
+                let shard = self.read_shard(idx);
+                for locks in shard.values() {
+                    for existing in locks {
+                        if existing.agent_id == requested.agent_id {
+                            continue;
+                        }
+                        let existing_is_dir = is_dir_scope(&existing.file_path, existing.line_range);
+                        if scopes_overlap(file_path, true, &existing.file_path, existing_is_dir) {
+                            return Err(Conflict {
+                                file_path: file_path.to_path_buf(),
+                                existing_lock: existing.clone(),
+                                requested_lock: requested.clone(),
+                                kind: ConflictKind::ScopeOverlap,
+                            });
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        let target_shard = shard_idx(requested_hash);
+        {
+            let shard = self.read_shard(target_shard);
+            Self::check_file_bucket(&shard, requested_hash, &requested)?;
+        }
+        if let Some(site_map) = site_map {
+            for caller_hash in site_map.get_callers(requested_hash) {
+                if caller_hash == requested_hash {
+                    continue;
+                }
+                let shard = self.read_shard(shard_idx(caller_hash));
+                Self::check_semantic_callers_in_bucket(&shard, caller_hash, &requested)?;
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -535,14 +693,13 @@ impl WriteGate {
             self.prune_stale(LOCK_TTL);
         }
 
-        let mut table = self.write_table();
         let requested_is_dir = is_dir_scope(&file_path, line_range);
         let requested_hash = path_identity_hash(&file_path);
 
         let requested = EditLock {
             file_path,
             line_range,
-            agent_id: agent_id.clone(),
+            agent_id,
             timestamp: Instant::now(),
             claimed_unix: now,
             symbol,
@@ -550,130 +707,80 @@ impl WriteGate {
             ttl,
         };
 
-        Self::find_conflict_locked(&table, requested_hash, &requested, site_map)?;
-
         if requested_is_dir {
-            table.dir_locks.push(requested);
-        } else {
-            table
-                .file_locks
-                .entry(requested_hash)
-                .or_default()
-                .push(requested);
-            table
-                .by_agent
-                .entry(agent_id)
-                .or_default()
-                .insert(requested_hash);
-        }
-        Ok(())
-    }
-
-    fn find_conflict_locked(
-        table: &LockTable,
-        requested_hash: u64,
-        requested: &EditLock,
-        site_map: Option<&SiteMap>,
-    ) -> Result<(), Conflict> {
-        let file_path = &requested.file_path;
-        let line_range = requested.line_range;
-        let agent_id = &requested.agent_id;
-        let requested_is_dir = is_dir_scope(file_path, line_range);
-
-        // 1a. O(1) exact-file conflict check (symbol-level or line-range overlap).
-        if !requested_is_dir {
-            if let Some(existing_locks) = table.file_locks.get(&requested_hash) {
-                for existing in existing_locks {
-                    if existing.agent_id == *agent_id {
-                        continue;
-                    }
-                    if let (Some(req_sym), Some(exist_sym)) = (&requested.symbol, &existing.symbol)
-                    {
-                        if req_sym == exist_sym {
+            // Read-check all 64 shards in ascending order (deadlock-free).
+            for idx in 0..SHARD_COUNT {
+                let shard = self.read_shard(idx);
+                for locks in shard.values() {
+                    for existing in locks {
+                        if existing.agent_id == requested.agent_id {
+                            continue;
+                        }
+                        let existing_is_dir = is_dir_scope(&existing.file_path, existing.line_range);
+                        if scopes_overlap(
+                            &requested.file_path,
+                            true,
+                            &existing.file_path,
+                            existing_is_dir,
+                        ) {
                             return Err(Conflict {
-                                file_path: file_path.clone(),
+                                file_path: requested.file_path.clone(),
                                 existing_lock: existing.clone(),
                                 requested_lock: requested.clone(),
-                                kind: ConflictKind::DirectLine,
+                                kind: ConflictKind::ScopeOverlap,
                             });
                         }
-                        continue;
-                    }
-                    let (req_start, req_end) = line_range;
-                    let (exist_start, exist_end) = existing.line_range;
-                    if req_start <= exist_end && req_end >= exist_start {
-                        return Err(Conflict {
-                            file_path: file_path.clone(),
-                            existing_lock: existing.clone(),
-                            requested_lock: requested.clone(),
-                            kind: ConflictKind::DirectLine,
-                        });
                     }
                 }
             }
-        } else {
-            // Directory-scope request: check against all active file locks.
-            for locks in table.file_locks.values() {
-                for existing in locks {
-                    if existing.agent_id == *agent_id {
-                        continue;
-                    }
-                    let existing_is_dir = is_dir_scope(&existing.file_path, existing.line_range);
-                    if scopes_overlap(
-                        file_path,
-                        true,
-                        &existing.file_path,
-                        existing_is_dir,
-                    ) {
-                        return Err(Conflict {
-                            file_path: file_path.clone(),
-                            existing_lock: existing.clone(),
-                            requested_lock: requested.clone(),
-                            kind: ConflictKind::ScopeOverlap,
-                        });
-                    }
-                }
-            }
-        }
-
-        // 1b. Directory-scope locks (typically empty or tiny).
-        for existing in &table.dir_locks {
-            if existing.agent_id == *agent_id {
-                continue;
-            }
-            if scopes_overlap(file_path, requested_is_dir, &existing.file_path, true) {
-                return Err(Conflict {
-                    file_path: file_path.clone(),
-                    existing_lock: existing.clone(),
-                    requested_lock: requested.clone(),
-                    kind: ConflictKind::ScopeOverlap,
-                });
-            }
-        }
-
-        // 2. O(callers.len()) semantic coupling check via hash lookup instead of
-        //    scanning every locked file in the workspace.
-        if let Some(site_map) = site_map {
-            let callers = site_map.get_callers(requested_hash);
-            for caller_hash in callers {
-                if caller_hash == requested_hash {
+            let mut dirs = self.write_dirs();
+            for existing in dirs.iter() {
+                if existing.agent_id == requested.agent_id {
                     continue;
                 }
-                if let Some(other_locks) = table.file_locks.get(&caller_hash) {
-                    for existing in other_locks {
-                        if existing.agent_id != *agent_id {
-                            return Err(Conflict {
-                                file_path: file_path.clone(),
-                                existing_lock: existing.clone(),
-                                requested_lock: requested.clone(),
-                                kind: ConflictKind::Semantic,
-                            });
-                        }
-                    }
+                if scopes_overlap(&requested.file_path, true, &existing.file_path, true) {
+                    return Err(Conflict {
+                        file_path: requested.file_path.clone(),
+                        existing_lock: existing.clone(),
+                        requested_lock: requested.clone(),
+                        kind: ConflictKind::ScopeOverlap,
+                    });
                 }
+            }
+            dirs.push(requested);
+            self.dir_lock_count.store(dirs.len(), Ordering::Relaxed);
+            return Ok(());
+        }
+
+        // Fast-path file-level acquisition:
+        // 1. Check directory locks only if any exist.
+        self.check_dir_locks(&requested, false)?;
+
+        let target_shard = shard_idx(requested_hash);
+        let callers = site_map.map(|sm| sm.get_callers(requested_hash)).unwrap_or_default();
+
+        // 2. Short read-check on cross-shard semantic callers (released immediately).
+        for &caller_hash in &callers {
+            if caller_hash == requested_hash {
+                continue;
+            }
+            let c_shard = shard_idx(caller_hash);
+            if c_shard != target_shard {
+                let shard = self.read_shard(c_shard);
+                Self::check_semantic_callers_in_bucket(&shard, caller_hash, &requested)?;
             }
         }
 
+        // 3. Single shard write lock: exact-file check + same-shard semantic callers + insert.
+        let mut shard = self.write_shard(target_shard);
+        Self::check_file_bucket(&shard, requested_hash, &requested)?;
+        for &caller_hash in &callers {
+            if caller_hash == requested_hash || shard_idx(caller_hash) != target_shard {
+                continue;
+            }
+            Self::check_semantic_callers_in_bucket(&shard, caller_hash, &requested)?;
+        }
+        shard.entry(requested_hash).or_default().push(requested);
         Ok(())
     }
 
@@ -689,56 +796,47 @@ impl WriteGate {
 
     /// Release locks held by `agent_id` on a specific path.
     pub fn release(&self, file_path: &Path, agent_id: &str) {
-        let target_canonical = canonicalize_scope_path(file_path);
-        let target_hash = hash_str(&target_canonical);
-        let mut table = self.write_table();
-        let mut remove_key = false;
-        if let Some(file_locks) = table.file_locks.get_mut(&target_hash) {
-            file_locks.retain(|lock| lock.agent_id != agent_id);
-            remove_key = file_locks.is_empty();
-        }
-        if remove_key {
-            table.file_locks.remove(&target_hash);
-        }
-        let still_held = table
-            .file_locks
-            .get(&target_hash)
-            .is_some_and(|v| v.iter().any(|l| l.agent_id == agent_id));
-        if !still_held {
-            if let Some(agent_hashes) = table.by_agent.get_mut(agent_id) {
-                agent_hashes.remove(&target_hash);
-                if agent_hashes.is_empty() {
-                    table.by_agent.remove(agent_id);
-                }
+        let target_hash = path_identity_hash(file_path);
+        {
+            let mut shard = self.write_shard(shard_idx(target_hash));
+            let mut remove_key = false;
+            if let Some(file_locks) = shard.get_mut(&target_hash) {
+                file_locks.retain(|lock| lock.agent_id != agent_id);
+                remove_key = file_locks.is_empty();
+            }
+            if remove_key {
+                shard.remove(&target_hash);
             }
         }
-        table.dir_locks.retain(|lock| {
-            !(lock.agent_id == agent_id
-                && canonicalize_scope_path(&lock.file_path) == target_canonical)
-        });
+        if self.dir_lock_count.load(Ordering::Relaxed) > 0 {
+            let target_canonical = canonicalize_scope_path(file_path);
+            let mut dirs = self.write_dirs();
+            dirs.retain(|lock| {
+                !(lock.agent_id == agent_id
+                    && canonicalize_scope_path(&lock.file_path) == target_canonical)
+            });
+            self.dir_lock_count.store(dirs.len(), Ordering::Relaxed);
+        }
     }
 
     /// Release every lock held by `agent_id` across all tracked paths.
     pub fn release_for_agent(&self, agent_id: &str) {
-        let mut table = self.write_table();
-        if let Some(hashes) = table.by_agent.remove(agent_id) {
-            for hash in hashes {
-                let mut remove_key = false;
-                if let Some(file_locks) = table.file_locks.get_mut(&hash) {
-                    file_locks.retain(|lock| lock.agent_id != agent_id);
-                    remove_key = file_locks.is_empty();
-                }
-                if remove_key {
-                    table.file_locks.remove(&hash);
-                }
-            }
+        for idx in 0..SHARD_COUNT {
+            let mut shard = self.write_shard(idx);
+            shard.retain(|_, file_locks| {
+                file_locks.retain(|lock| lock.agent_id != agent_id);
+                !file_locks.is_empty()
+            });
         }
-        table.dir_locks.retain(|lock| lock.agent_id != agent_id);
+        if self.dir_lock_count.load(Ordering::Relaxed) > 0 {
+            let mut dirs = self.write_dirs();
+            dirs.retain(|lock| lock.agent_id != agent_id);
+            self.dir_lock_count.store(dirs.len(), Ordering::Relaxed);
+        }
     }
 
     /// Drop locks older than their per-lock TTL (or `default_max_age` when unset).
     pub fn prune_stale(&self, default_max_age: Duration) {
-        let mut table = self.write_table();
         let now = Instant::now();
         let is_fresh = |lock: &EditLock| {
             let max_age = lock.ttl.unwrap_or(default_max_age);
@@ -746,36 +844,33 @@ impl WriteGate {
                 .map(|d| d <= max_age)
                 .unwrap_or(true)
         };
-        table.file_locks.retain(|_, file_locks| {
-            file_locks.retain(is_fresh);
-            !file_locks.is_empty()
-        });
-        table.dir_locks.retain(is_fresh);
-        let table_ref = &mut *table;
-        let file_locks_ref = &table_ref.file_locks;
-        table_ref.by_agent.retain(|agent, hashes| {
-            hashes.retain(|h| {
-                file_locks_ref
-                    .get(h)
-                    .is_some_and(|v| v.iter().any(|l| l.agent_id == *agent))
+        for idx in 0..SHARD_COUNT {
+            let mut shard = self.write_shard(idx);
+            shard.retain(|_, file_locks| {
+                file_locks.retain(is_fresh);
+                !file_locks.is_empty()
             });
-            !hashes.is_empty()
-        });
+        }
+        let mut dirs = self.write_dirs();
+        dirs.retain(is_fresh);
+        self.dir_lock_count.store(dirs.len(), Ordering::Relaxed);
     }
 
     /// Get active locks for a specific file.
     pub fn get_locks_for_file(&self, file_path: &Path) -> Vec<EditLock> {
-        let target_canonical = canonicalize_scope_path(file_path);
-        let target_hash = hash_str(&target_canonical);
-        let table = self.read_table();
-        let mut out = table
-            .file_locks
+        let target_hash = path_identity_hash(file_path);
+        let mut out = self
+            .read_shard(shard_idx(target_hash))
             .get(&target_hash)
             .cloned()
             .unwrap_or_default();
-        for lock in &table.dir_locks {
-            if canonicalize_scope_path(&lock.file_path) == target_canonical {
-                out.push(lock.clone());
+        if self.dir_lock_count.load(Ordering::Relaxed) > 0 {
+            let target_canonical = canonicalize_scope_path(file_path);
+            let dirs = self.read_dirs();
+            for lock in dirs.iter() {
+                if canonicalize_scope_path(&lock.file_path) == target_canonical {
+                    out.push(lock.clone());
+                }
             }
         }
         out
@@ -784,64 +879,90 @@ impl WriteGate {
     /// Whether `agent_id` currently holds a lock on the resource at `path`.
     /// Used by the coordination bus to decide whether a release should broadcast.
     pub fn holds(&self, agent_id: &str, path: &Path) -> bool {
-        let canonical = canonicalize_scope_path(path);
-        let target_hash = hash_str(&canonical);
-        let table = self.read_table();
-        table
-            .file_locks
+        let target_hash = path_identity_hash(path);
+        if self
+            .read_shard(shard_idx(target_hash))
             .get(&target_hash)
             .is_some_and(|locks| locks.iter().any(|l| l.agent_id == agent_id))
-            || table
-                .dir_locks
+        {
+            return true;
+        }
+        if self.dir_lock_count.load(Ordering::Relaxed) > 0 {
+            let canonical = canonicalize_scope_path(path);
+            return self
+                .read_dirs()
                 .iter()
-                .any(|l| l.agent_id == agent_id && canonicalize_scope_path(&l.file_path) == canonical)
+                .any(|l| l.agent_id == agent_id && canonicalize_scope_path(&l.file_path) == canonical);
+        }
+        false
     }
 
     /// Whether some *other* owner holds a lock on the resource at `path`.
     pub fn is_locked_by_other(&self, agent_id: &str, path: &Path) -> bool {
-        let canonical = canonicalize_scope_path(path);
-        let target_hash = hash_str(&canonical);
-        let table = self.read_table();
-        table
-            .file_locks
+        let target_hash = path_identity_hash(path);
+        if self
+            .read_shard(shard_idx(target_hash))
             .get(&target_hash)
             .is_some_and(|locks| locks.iter().any(|l| l.agent_id != agent_id))
-            || table
-                .dir_locks
+        {
+            return true;
+        }
+        if self.dir_lock_count.load(Ordering::Relaxed) > 0 {
+            let canonical = canonicalize_scope_path(path);
+            return self
+                .read_dirs()
                 .iter()
-                .any(|l| l.agent_id != agent_id && canonicalize_scope_path(&l.file_path) == canonical)
+                .any(|l| l.agent_id != agent_id && canonicalize_scope_path(&l.file_path) == canonical);
+        }
+        false
     }
 
     /// Every current claim as `(path, owner)`. Mirrors the old bus view.
     pub fn locked_files(&self) -> Vec<(PathBuf, String)> {
-        let table = self.read_table();
-        table
-            .file_locks
-            .values()
-            .flat_map(|locks| locks.iter())
-            .chain(table.dir_locks.iter())
-            .map(|l| (l.file_path.clone(), l.agent_id.clone()))
-            .collect()
+        let mut out = Vec::new();
+        for idx in 0..SHARD_COUNT {
+            let shard = self.read_shard(idx);
+            for locks in shard.values() {
+                for l in locks {
+                    out.push((l.file_path.clone(), l.agent_id.clone()));
+                }
+            }
+        }
+        if self.dir_lock_count.load(Ordering::Relaxed) > 0 {
+            for l in self.read_dirs().iter() {
+                out.push((l.file_path.clone(), l.agent_id.clone()));
+            }
+        }
+        out
     }
 
     /// Every current claim with its wall-clock acquisition time, for stale reporting.
     pub fn lock_details(&self) -> Vec<(PathBuf, String, u64)> {
-        let table = self.read_table();
-        table
-            .file_locks
-            .values()
-            .flat_map(|locks| locks.iter())
-            .chain(table.dir_locks.iter())
-            .map(|l| (l.file_path.clone(), l.agent_id.clone(), l.claimed_unix))
-            .collect()
+        let mut out = Vec::new();
+        for idx in 0..SHARD_COUNT {
+            let shard = self.read_shard(idx);
+            for locks in shard.values() {
+                for l in locks {
+                    out.push((l.file_path.clone(), l.agent_id.clone(), l.claimed_unix));
+                }
+            }
+        }
+        if self.dir_lock_count.load(Ordering::Relaxed) > 0 {
+            for l in self.read_dirs().iter() {
+                out.push((l.file_path.clone(), l.agent_id.clone(), l.claimed_unix));
+            }
+        }
+        out
     }
 
     /// Drop every lock. Session-cleanup surface for the coordination bus.
     pub fn clear_all(&self) {
-        let mut table = self.write_table();
-        table.file_locks.clear();
-        table.dir_locks.clear();
-        table.by_agent.clear();
+        for idx in 0..SHARD_COUNT {
+            self.write_shard(idx).clear();
+        }
+        let mut dirs = self.write_dirs();
+        dirs.clear();
+        self.dir_lock_count.store(0, Ordering::Relaxed);
     }
 
     /// Generate an adapter or contract resolution for a conflict.
@@ -890,27 +1011,30 @@ impl WriteGate {
     /// All currently held locks across every file. Test-only diagnostic.
     #[cfg(test)]
     pub fn active_locks(&self) -> Vec<EditLock> {
-        let table = self.read_table();
-        table
-            .file_locks
-            .values()
-            .flat_map(|locks| locks.iter())
-            .chain(table.dir_locks.iter())
-            .cloned()
-            .collect()
+        let mut out = Vec::new();
+        for idx in 0..SHARD_COUNT {
+            let shard = self.read_shard(idx);
+            for locks in shard.values() {
+                out.extend(locks.iter().cloned());
+            }
+        }
+        out.extend(self.read_dirs().iter().cloned());
+        out
     }
 
     /// Test helper: insert a lock with an explicit timestamp/TTL for stale-prune checks.
     #[cfg(test)]
     pub(crate) fn seed_lock_for_test(&self, lock: EditLock) {
-        let mut table = self.write_table();
         if is_dir_scope(&lock.file_path, lock.line_range) {
-            table.dir_locks.push(lock);
+            let mut dirs = self.write_dirs();
+            dirs.push(lock);
+            self.dir_lock_count.store(dirs.len(), Ordering::Relaxed);
         } else {
             let h = path_identity_hash(&lock.file_path);
-            let agent = lock.agent_id.clone();
-            table.file_locks.entry(h).or_default().push(lock);
-            table.by_agent.entry(agent).or_default().insert(h);
+            self.write_shard(shard_idx(h))
+                .entry(h)
+                .or_default()
+                .push(lock);
         }
     }
 }

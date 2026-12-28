@@ -6,7 +6,7 @@
 //! [`IncrementalUpdater`] batches dirty-file triple updates so that rapid
 //! successive edits can be coalesced into a single flush.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 use super::verifier::NdaNode;
@@ -98,16 +98,20 @@ impl std::fmt::Display for CacheStats {
 // ─── SitemapQueryCache ────────────────────────────────────────────────────────
 
 /// Default maximum number of entries before LRU eviction kicks in.
-const DEFAULT_MAX_ENTRIES: usize = 256;
+const DEFAULT_MAX_ENTRIES: usize = 4096;
 
 /// Default TTL for cache entries (seconds).
 const DEFAULT_TTL: u64 = 30;
 
-/// TTL-based, LRU-evicting query cache for SiteMap lookups.
+/// TTL-based, O(1) amortized LRU-evicting query cache for SiteMap lookups.
 pub struct SitemapQueryCache {
     cache: HashMap<u64, CacheEntry>,
-    /// Tracks access order for LRU eviction: front = least-recently used.
-    lru_order: Vec<u64>,
+    /// Lazy generation-tagged FIFO queue for O(1) amortized LRU eviction.
+    /// Entries whose generation no longer matches `entry_gen` are skipped on pop.
+    lru_queue: VecDeque<(u64, u64)>,
+    /// Latest generation stamp per live key.
+    entry_gen: HashMap<u64, u64>,
+    next_gen: u64,
     max_entries: usize,
     hits: u64,
     misses: u64,
@@ -117,9 +121,12 @@ pub struct SitemapQueryCache {
 impl SitemapQueryCache {
     /// Create a new cache with the given maximum entry count.
     pub fn new(max_entries: usize) -> Self {
+        let cap = max_entries.min(4096);
         Self {
-            cache: HashMap::with_capacity(max_entries.min(1024)),
-            lru_order: Vec::with_capacity(max_entries.min(1024)),
+            cache: HashMap::with_capacity(cap),
+            lru_queue: VecDeque::with_capacity(cap),
+            entry_gen: HashMap::with_capacity(cap),
+            next_gen: 1,
             max_entries,
             hits: 0,
             misses: 0,
@@ -181,7 +188,7 @@ impl SitemapQueryCache {
         };
 
         self.cache.insert(key, entry);
-        self.lru_order.push(key);
+        self.touch_lru(key);
     }
 
     /// Insert with the default TTL (30 s).
@@ -206,10 +213,27 @@ impl SitemapQueryCache {
         }
     }
 
+    /// Invalidate `file_hash` when an observed Merkle root differs from the expected root.
+    /// Returns `true` if invalidation occurred.
+    pub fn invalidate_if_merkle_changed(
+        &mut self,
+        file_hash: u64,
+        expected_merkle_root: u64,
+        current_merkle_root: u64,
+    ) -> bool {
+        if expected_merkle_root != current_merkle_root {
+            self.remove_entry(file_hash);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Clear the entire cache.
     pub fn invalidate_all(&mut self) {
         self.cache.clear();
-        self.lru_order.clear();
+        self.lru_queue.clear();
+        self.entry_gen.clear();
     }
 
     /// Return the cache hit rate as a fraction in `[0.0, 1.0]`.
@@ -263,25 +287,38 @@ impl SitemapQueryCache {
 
     // ── Internal helpers ──────────────────────────────────────────────────────
 
-    /// Remove an entry from both the map and the LRU list.
+    /// Remove an entry in O(1); stale queue nodes are dropped lazily on eviction.
     fn remove_entry(&mut self, key: u64) {
         self.cache.remove(&key);
-        self.lru_order.retain(|&k| k != key);
+        self.entry_gen.remove(&key);
     }
 
-    /// Evict the least-recently used entry (front of `lru_order`).
+    /// Evict the true least-recently used entry in O(1) amortized time.
     fn evict_lru(&mut self) {
-        if let Some(&victim) = self.lru_order.first() {
-            self.lru_order.remove(0);
-            self.cache.remove(&victim);
-            self.evictions += 1;
+        while let Some((victim, gen)) = self.lru_queue.pop_front() {
+            if self.entry_gen.get(&victim).copied() == Some(gen) {
+                self.entry_gen.remove(&victim);
+                if self.cache.remove(&victim).is_some() {
+                    self.evictions += 1;
+                    break;
+                }
+            }
         }
     }
 
-    /// Move `key` to the back of `lru_order` (most-recently used).
+    /// Mark `key` as most-recently used in O(1) time. Compacts the lazy queue
+    /// only when tombstones exceed `4 * max_entries`.
     fn touch_lru(&mut self, key: u64) {
-        self.lru_order.retain(|&k| k != key);
-        self.lru_order.push(key);
+        let gen = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1);
+        self.entry_gen.insert(key, gen);
+        self.lru_queue.push_back((key, gen));
+        let compact_at = self.max_entries.saturating_mul(4).max(64);
+        if self.lru_queue.len() > compact_at {
+            let entry_gen = &self.entry_gen;
+            self.lru_queue
+                .retain(|(k, g)| entry_gen.get(k).copied() == Some(*g));
+        }
     }
 }
 
@@ -717,5 +754,32 @@ mod tests {
         }
 
         assert!(cache.get(100).is_none());
+    }
+
+    #[test]
+    fn test_o1_lru_evicts_true_least_recently_used_after_touches() {
+        let mut cache = SitemapQueryCache::new(3);
+        cache.insert(1, triples_result(1), 60);
+        cache.insert(2, triples_result(2), 60);
+        cache.insert(3, triples_result(3), 60);
+        // Touch 1 and 3 so 2 becomes the true LRU.
+        assert!(cache.get(1).is_some());
+        assert!(cache.get(3).is_some());
+        // Inserting 4 must evict 2, keeping 1, 3, and 4.
+        cache.insert(4, triples_result(4), 60);
+        assert!(cache.get(2).is_none(), "expected key 2 to be evicted");
+        assert!(cache.get(1).is_some());
+        assert!(cache.get(3).is_some());
+        assert!(cache.get(4).is_some());
+    }
+
+    #[test]
+    fn test_invalidate_if_merkle_changed() {
+        let mut cache = SitemapQueryCache::new(16);
+        cache.insert(77, triples_result(2), 60);
+        assert!(!cache.invalidate_if_merkle_changed(77, 0xAAAA, 0xAAAA));
+        assert!(cache.get(77).is_some());
+        assert!(cache.invalidate_if_merkle_changed(77, 0xAAAA, 0xBBBB));
+        assert!(cache.get(77).is_none());
     }
 }
