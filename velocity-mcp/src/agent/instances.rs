@@ -160,6 +160,15 @@ pub struct InstanceRecord {
     /// (which generates one) or by an explicit `instance_add` argument.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_token: Option<String>,
+    /// Last reported CPU utilization percentage (0.0..=100.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_load_pct: Option<f32>,
+    /// Last reported free RAM in megabytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_ram_mb: Option<u64>,
+    /// Last reported `sccache` hit rate (0.0..=1.0) for buildbox warmth weighting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sccache_hit_rate: Option<f32>,
 }
 
 impl InstanceRecord {
@@ -184,6 +193,9 @@ impl InstanceRecord {
             last_seen_secs: 0,
             in_flight: 0,
             auth_token: None,
+            cpu_load_pct: None,
+            free_ram_mb: None,
+            sccache_hit_rate: None,
         }
     }
 
@@ -229,6 +241,40 @@ impl InstanceRecord {
             };
         }
     }
+
+    /// Record a live load heartbeat carrying queue depth, CPU utilization, free
+    /// RAM, and optional `sccache` warmth for load-aware P2C scheduling.
+    pub fn record_load_heartbeat(
+        &mut self,
+        in_flight: u32,
+        cpu_load_pct: f32,
+        free_ram_mb: u64,
+        sccache_hit_rate: Option<f32>,
+        now_secs: u64,
+    ) {
+        self.status = InstanceStatus::Online;
+        self.last_seen_secs = now_secs;
+        self.in_flight = in_flight;
+        self.cpu_load_pct = Some(cpu_load_pct.clamp(0.0, 100.0));
+        self.free_ram_mb = Some(free_ram_mb);
+        self.sccache_hit_rate = sccache_hit_rate.map(|r| r.clamp(0.0, 1.0));
+    }
+
+    /// Composite routing cost (lower is better): balances active queue depth,
+    /// CPU pressure, and a small bonus for warm `sccache` buildboxes.
+    pub fn effective_load_score(&self) -> f64 {
+        let queue_cost = self.in_flight as f64 * 10.0;
+        let cpu_cost = self.cpu_load_pct.unwrap_or(0.0) as f64 * 0.25;
+        let cache_bonus = self.sccache_hit_rate.unwrap_or(0.0) as f64 * 2.0;
+        queue_cost + cpu_cost - cache_bonus
+    }
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
 }
 
 /// Turn a display name into the id shape: lowercase alphanumeric runs joined
@@ -304,15 +350,12 @@ impl InstanceRegistry {
         }
     }
 
-    /// Save to the loaded path (or an explicit one). Parent dirs are created.
+    /// Save to the loaded path (or an explicit one) atomically. Parent dirs are created.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-        }
         let body = serde_json::to_string_pretty(self)
             .map_err(|e| format!("cannot serialize instances: {e}"))?;
-        std::fs::write(path, body).map_err(|e| format!("cannot write {}: {e}", path.display()))
+        crate::automation::write_file_atomic(path, body.as_bytes())
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))
     }
 
     /// Insert or replace by id. Rejects a name collision with a *different*
@@ -384,6 +427,40 @@ impl InstanceRegistry {
         let mut cands = self.candidates(q, now_secs);
         cands.sort_by(|a, b| a.in_flight.cmp(&b.in_flight).then_with(|| a.id.cmp(&b.id)));
         cands.first().copied()
+    }
+
+    /// Power-of-Two-Choices (P2C) load-aware pick: deterministically samples
+    /// two distinct eligible nodes from `seed` and selects the one with lower
+    /// [`InstanceRecord::effective_load_score`], preventing herding when many
+    /// agents dispatch concurrently.
+    pub fn pick_p2c(&self, q: &RouteQuery, now_secs: u64, seed: u64) -> Option<&InstanceRecord> {
+        let cands = self.candidates(q, now_secs);
+        match cands.len() {
+            0 => None,
+            1 => Some(cands[0]),
+            n => {
+                let i1 = (splitmix64(seed) as usize) % n;
+                let mut i2 = (splitmix64(seed ^ 0xa5a5_5a5a_f0f0_0f0f) as usize) % n;
+                if i2 == i1 {
+                    i2 = (i1 + 1) % n;
+                }
+                let a = cands[i1];
+                let b = cands[i2];
+                let sa = a.effective_load_score();
+                let sb = b.effective_load_score();
+                match sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal) {
+                    std::cmp::Ordering::Less => Some(a),
+                    std::cmp::Ordering::Greater => Some(b),
+                    std::cmp::Ordering::Equal => {
+                        if a.id <= b.id {
+                            Some(a)
+                        } else {
+                            Some(b)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Increment the in-flight counter of a routed node (claim).
@@ -650,5 +727,34 @@ mod tests {
         let reg = InstanceRegistry::default();
         assert!(reg.file_path().is_none());
         assert!(reg.save_in_place().is_err());
+    }
+
+    #[test]
+    fn load_heartbeat_and_p2c_spread_work_and_favor_lower_load() {
+        let mut reg = InstanceRegistry::default();
+        let now = 1_000;
+        for i in 0..8u32 {
+            let mut rec = buildbox(&format!("box-{i}"), &format!("10.0.0.{i}:9191"));
+            rec.record_load_heartbeat(1, 20.0, 16_384, Some(0.8), now);
+            reg.upsert(rec).unwrap();
+        }
+        let q = RouteQuery {
+            role: Some(InstanceRole::Buildbox),
+            platform: Some(InstancePlatform::Linux),
+            require_labels: &[],
+        };
+
+        // Equally loaded fleet: P2C across 64 seeds must hit multiple distinct nodes.
+        let mut seen = std::collections::HashSet::new();
+        for s in 0..64u64 {
+            seen.insert(reg.pick_p2c(&q, now, s).unwrap().id.clone());
+        }
+        assert!(seen.len() >= 4, "expected P2C spread, got {seen:?}");
+
+        // Warm sccache + lower CPU must score strictly lower than cold high-CPU node.
+        let mut cold = buildbox("cold", "10.0.0.99:9191");
+        cold.record_load_heartbeat(1, 80.0, 2_048, Some(0.0), now);
+        let warm = reg.get("box-0").unwrap();
+        assert!(warm.effective_load_score() < cold.effective_load_score());
     }
 }

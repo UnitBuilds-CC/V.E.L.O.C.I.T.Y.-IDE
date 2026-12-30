@@ -4,7 +4,7 @@
 //! failed approaches, and domain-specific knowledge between runs.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -38,16 +38,31 @@ pub struct MemoryHit {
     pub similarity: f64,
 }
 
-/// Persistent memory store backed by a JSON file in `.velocity/memory.nda`.
+/// Persistent memory store backed by a JSON file in `.velocity/memory.nda`,
+/// accelerated by an in-memory inverted term index so `recall()` avoids
+/// re-tokenizing all entries on every query.
 pub struct PersistentMemory {
     /// Path to the memory file.
     file_path: PathBuf,
     /// In-memory index of all entries.
     entries: HashMap<String, MemoryEntry>,
+    /// Cached tokenized terms per entry key.
+    term_cache: HashMap<String, Vec<String>>,
+    /// Inverted index mapping lowercase token -> set of entry keys containing it.
+    term_index: HashMap<String, HashSet<String>>,
     /// Whether the store has unsaved changes.
     dirty: bool,
     /// Maximum number of entries before pruning low-score items.
     max_entries: usize,
+}
+
+fn entry_terms(entry: &MemoryEntry) -> Vec<String> {
+    let mut terms = tokenize(&entry.content);
+    for tag in &entry.tags {
+        terms.extend(tokenize(tag));
+    }
+    terms.extend(tokenize(&entry.key));
+    terms
 }
 
 impl PersistentMemory {
@@ -62,12 +77,67 @@ impl PersistentMemory {
             HashMap::new()
         };
 
-        Self {
+        let mut store = Self {
             file_path,
             entries,
+            term_cache: HashMap::new(),
+            term_index: HashMap::new(),
             dirty: false,
             max_entries: 1000,
+        };
+        store.rebuild_index();
+        store
+    }
+
+    /// Override the maximum retained entry cap (useful for domain-scale stores).
+    pub fn with_max_entries(mut self, max_entries: usize) -> Self {
+        self.max_entries = max_entries.max(1);
+        self.prune_if_needed();
+        self
+    }
+
+    fn rebuild_index(&mut self) {
+        self.term_cache.clear();
+        self.term_index.clear();
+        let snapshot: Vec<(String, Vec<String>)> = self
+            .entries
+            .iter()
+            .map(|(k, e)| (k.clone(), entry_terms(e)))
+            .collect();
+        for (key, terms) in snapshot {
+            for t in &terms {
+                self.term_index
+                    .entry(t.clone())
+                    .or_default()
+                    .insert(key.clone());
+            }
+            self.term_cache.insert(key, terms);
         }
+    }
+
+    fn unindex_key(&mut self, key: &str) {
+        if let Some(old_terms) = self.term_cache.remove(key) {
+            for t in old_terms {
+                if let Some(bucket) = self.term_index.get_mut(&t) {
+                    bucket.remove(key);
+                    if bucket.is_empty() {
+                        self.term_index.remove(&t);
+                    }
+                }
+            }
+        }
+    }
+
+    fn index_entry(&mut self, entry: &MemoryEntry) {
+        self.unindex_key(&entry.key);
+        let terms = entry_terms(entry);
+        for t in &terms {
+            self.term_index
+                .entry(t.clone())
+                .or_default()
+                .insert(entry.key.clone());
+        }
+        self.term_cache.insert(entry.key.clone(), terms);
     }
 
     /// Store a new memory or update an existing one.
@@ -75,57 +145,65 @@ impl PersistentMemory {
         let now = current_timestamp();
         let tags_vec: Vec<String> = tags.iter().map(|t| t.to_string()).collect();
 
-        if let Some(existing) = self.entries.get_mut(key) {
+        let entry = if let Some(existing) = self.entries.get_mut(key) {
             // Update existing: merge content, boost score
             existing.content = content.to_string();
             existing.score = (existing.score + score) / 2.0;
             existing.tags = tags_vec;
             existing.last_accessed = now;
             existing.access_count += 1;
+            existing.clone()
         } else {
-            self.entries.insert(
-                key.to_string(),
-                MemoryEntry {
-                    key: key.to_string(),
-                    content: content.to_string(),
-                    tags: tags_vec,
-                    score: score.clamp(0.0, 1.0),
-                    access_count: 1,
-                    created_at: now,
-                    last_accessed: now,
-                },
-            );
-        }
+            let e = MemoryEntry {
+                key: key.to_string(),
+                content: content.to_string(),
+                tags: tags_vec,
+                score: score.clamp(0.0, 1.0),
+                access_count: 1,
+                created_at: now,
+                last_accessed: now,
+            };
+            self.entries.insert(key.to_string(), e.clone());
+            e
+        };
 
+        self.index_entry(&entry);
         self.dirty = true;
         self.prune_if_needed();
     }
 
-    /// Recall memories relevant to a query using TF-IDF cosine similarity.
+    /// Recall memories relevant to a query using TF-IDF cosine similarity over
+    /// the in-memory inverted term index.
     pub fn recall(&self, query: &str, limit: usize) -> Vec<MemoryHit> {
         let query_terms = tokenize(query);
         if query_terms.is_empty() {
             return Vec::new();
         }
 
-        let mut hits: Vec<MemoryHit> = self
-            .entries
-            .values()
-            .map(|entry| {
-                let entry_terms = tokenize(&entry.content);
-                let tag_terms: Vec<String> = entry.tags.iter().flat_map(|t| tokenize(t)).collect();
-                let all_terms: Vec<String> = entry_terms
-                    .into_iter()
-                    .chain(tag_terms)
-                    .chain(tokenize(&entry.key))
-                    .collect();
-                let similarity = cosine_similarity(&query_terms, &all_terms);
-                MemoryHit {
-                    entry: entry.clone(),
-                    similarity,
+        let mut candidates: HashSet<&String> = HashSet::new();
+        for term in &query_terms {
+            if let Some(keys) = self.term_index.get(term) {
+                for k in keys {
+                    candidates.insert(k);
+                }
+            }
+        }
+
+        let mut hits: Vec<MemoryHit> = candidates
+            .into_iter()
+            .filter_map(|key| {
+                let entry = self.entries.get(key)?;
+                let cached_terms = self.term_cache.get(key)?;
+                let similarity = cosine_similarity(&query_terms, cached_terms);
+                if similarity > 0.01 {
+                    Some(MemoryHit {
+                        entry: entry.clone(),
+                        similarity,
+                    })
+                } else {
+                    None
                 }
             })
-            .filter(|h| h.similarity > 0.01)
             .collect();
 
         // Sort by combined score: similarity * entry.score
@@ -174,6 +252,7 @@ impl PersistentMemory {
     pub fn forget(&mut self, key: &str) -> bool {
         let removed = self.entries.remove(key).is_some();
         if removed {
+            self.unindex_key(key);
             self.dirty = true;
         }
         removed
@@ -203,17 +282,15 @@ impl PersistentMemory {
         self.entries.values()
     }
 
-    /// Save to disk if there are unsaved changes.
+    /// Save to disk atomically if there are unsaved changes.
     pub fn save(&mut self) -> Result<(), String> {
         if !self.dirty {
             return Ok(());
         }
-        if let Some(parent) = self.file_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let json = serde_json::to_string_pretty(&self.entries)
             .map_err(|e| format!("Serialize failed: {}", e))?;
-        std::fs::write(&self.file_path, json).map_err(|e| format!("Write failed: {}", e))?;
+        crate::automation::write_file_atomic(&self.file_path, json.as_bytes())
+            .map_err(|e| format!("Write failed: {}", e))?;
         self.dirty = false;
         Ok(())
     }
@@ -242,6 +319,7 @@ impl PersistentMemory {
         let to_remove = self.entries.len() - self.max_entries;
         for (key, _) in keys.into_iter().take(to_remove) {
             self.entries.remove(&key);
+            self.unindex_key(&key);
         }
     }
 }
@@ -1194,5 +1272,28 @@ mod tests {
 
         let loaded = store.load_session("overwrite-test").unwrap();
         assert_eq!(loaded.len(), 1);
+    }
+
+    #[test]
+    fn inverted_index_tracks_updates_forgets_and_custom_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mem = PersistentMemory::open(dir.path()).with_max_entries(2500);
+        mem.remember("k1", "mojo frame header backward compat", &["ipc"], 0.9);
+        mem.remember("k2", "blink css specificity cascade", &["css"], 0.8);
+        assert_eq!(mem.recall("mojo header", 5)[0].entry.key, "k1");
+
+        // Updating k1 must drop stale term "mojo" and index new term "quic".
+        mem.remember("k1", "quic congestion control window", &["net"], 0.95);
+        assert!(mem.recall("mojo", 5).is_empty());
+        assert_eq!(mem.recall("quic congestion", 5)[0].entry.key, "k1");
+
+        // Forgetting k2 must remove it from the inverted index immediately.
+        assert!(mem.forget("k2"));
+        assert!(mem.recall("specificity", 5).is_empty());
+
+        // Atomic save + reload rebuilds the inverted index cleanly.
+        mem.save().unwrap();
+        let reloaded = PersistentMemory::open(dir.path());
+        assert_eq!(reloaded.recall("quic", 5)[0].entry.key, "k1");
     }
 }

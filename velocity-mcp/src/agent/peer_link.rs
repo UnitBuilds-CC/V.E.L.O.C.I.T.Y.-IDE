@@ -304,6 +304,20 @@ pub struct PeerManager {
     workspace_root: Option<PathBuf>,
 }
 
+/// Default peer fan-out per epidemic gossip round (O(log P) convergence).
+pub const DEFAULT_GOSSIP_FANOUT: usize = 3;
+
+fn gossip_hash(seed: u64, peer_id: &str) -> u64 {
+    let mut h = seed ^ 0xcbf2_9ce4_8422_2325;
+    for b in peer_id.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
 impl PeerManager {
     /// The workspace this manager is rooted at, when initialized. It is also
     /// the home of the durable op-log that `POST /peer/ops` replicates.
@@ -870,6 +884,46 @@ impl PeerManager {
         };
         let (merged, _skipped) = crate::automation::replication::merge_remote_ops(&store, &inbound);
         Ok((merged, request.ops.len()))
+    }
+
+    /// Deterministically select up to `max_fanout` online peers for an epidemic
+    /// gossip round keyed by `round_seed`, rotating coverage across rounds
+    /// instead of hitting every peer on every heartbeat.
+    pub fn select_gossip_peers(&self, max_fanout: usize, round_seed: u64) -> Vec<PeerIdentity> {
+        if max_fanout == 0 {
+            return Vec::new();
+        }
+        let mut peers: Vec<PeerIdentity> = self.online_peers().into_iter().cloned().collect();
+        peers.sort_by(|a, b| {
+            gossip_hash(round_seed, &a.id)
+                .cmp(&gossip_hash(round_seed, &b.id))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        peers.truncate(max_fanout);
+        peers
+    }
+
+    /// Bounded fan-out epidemic gossip round syncing only against up to
+    /// `max_fanout` deterministically chosen online peers (O(log P) convergence
+    /// rather than O(P^2) all-to-all sync).
+    pub fn gossip_sync_round(
+        &self,
+        max_fanout: usize,
+        round_seed: u64,
+    ) -> (usize, usize, Vec<(String, String)>) {
+        let mut merged = 0usize;
+        let mut sent = 0usize;
+        let mut failures: Vec<(String, String)> = Vec::new();
+        for peer in self.select_gossip_peers(max_fanout, round_seed) {
+            match self.sync_ops_with_peer(&peer.id) {
+                Ok((m, s)) => {
+                    merged += m;
+                    sent += s;
+                }
+                Err(e) => failures.push((peer.id, e)),
+            }
+        }
+        (merged, sent, failures)
     }
 
     /// One fan-out round of [`Self::sync_ops_with_peer`] across every *online*
@@ -1707,5 +1761,40 @@ mod tests {
         let (_merged, _sent, failures) = mgr.sync_all_peers();
         assert_eq!(failures.len(), 1, "the offline peer must not be attempted");
         assert_eq!(failures[0].0, "online-dead");
+    }
+
+    #[test]
+    fn select_gossip_peers_caps_fanout_excludes_offline_and_rotates() {
+        let mut mgr = PeerManager::new();
+        for i in 0..12u32 {
+            mgr.add_peer(PeerIdentity {
+                id: format!("peer-{i:02}"),
+                name: format!("Node {i}"),
+                host: "127.0.0.1".to_string(),
+                port: 9000 + i as u16,
+                auth_secret_handle: None,
+                first_seen: now_secs(),
+                last_seen: now_secs(),
+                online: i < 10,
+                capabilities: vec![],
+                environment: None,
+            });
+        }
+
+        let r1 = mgr.select_gossip_peers(DEFAULT_GOSSIP_FANOUT, 1);
+        assert_eq!(r1.len(), DEFAULT_GOSSIP_FANOUT);
+        assert!(r1.iter().all(|p| p.online));
+
+        let mut covered = std::collections::HashSet::new();
+        for seed in 0..20u64 {
+            for p in mgr.select_gossip_peers(DEFAULT_GOSSIP_FANOUT, seed) {
+                covered.insert(p.id);
+            }
+        }
+        assert!(
+            covered.len() >= 8,
+            "expected rotating gossip coverage across online fleet, got {}",
+            covered.len()
+        );
     }
 }
